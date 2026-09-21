@@ -802,10 +802,14 @@ impl FileService {
         let mut tx = self.db.begin().await?;
 
         let version: Option<(Uuid, bool, Uuid)> = sqlx::query_as(
-            "SELECT v.version_id, v.is_active, f.user_id FROM file_versions v JOIN files f ON f.file_id = v.file_id
-             WHERE v.version_id = $1 AND f.user_id = $2 AND f.deleted_at IS NULL FOR UPDATE",
+            "SELECT v.version_id, v.is_active, f.user_id FROM file_versions v
+     JOIN files f ON f.file_id = v.file_id
+     WHERE v.version_id = $1 AND f.user_id = $2 AND f.deleted_at IS NULL FOR UPDATE",
         )
-        .bind(req.version_id).bind(user_id).fetch_optional(&mut *tx).await?;
+        .bind(req.version_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let (_, is_active, _) = version.ok_or(AppError::NotFound)?;
         if is_active {
