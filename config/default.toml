@@ -28,7 +28,7 @@ cost = 12
 allowed_origins = []
 
 [rate_limit]
-auth_per_minute = 10
+auth_per_minute = 100
 api_per_minute = 600
 
 [r2]
