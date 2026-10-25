@@ -33,3 +33,7 @@ api_per_minute = 600
 
 [r2]
 presign_ttl_seconds = 3600
+
+[storage]
+user_quota_bytes = 10737418240     # 10 GiB per user
+max_file_size_bytes = 536870912000 # 500 GiB per file
