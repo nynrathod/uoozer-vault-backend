@@ -19,7 +19,6 @@ pub struct AuthService {
     db: PgPool,
     config: Arc<Settings>,
     jwt_keys: Arc<crypto::JwtKeyPair>,
-    pending_signups: Arc<dashmap::DashMap<String, crate::app_state::PendingSignup>>,
 }
 
 impl AuthService {
@@ -28,7 +27,6 @@ impl AuthService {
             db: state.db.clone(),
             config: state.config.clone(),
             jwt_keys: state.jwt_keys.clone(),
-            pending_signups: state.pending_signups.clone(),
         }
     }
 
@@ -79,16 +77,17 @@ impl AuthService {
         let params = crypto::argon2_params_json(&self.config.argon2);
         let signup_token = Uuid::new_v4().to_string();
 
-        self.pending_signups.insert(
-            signup_token.clone(),
-            crate::app_state::PendingSignup {
+        self.insert_pending_signup(
+            &signup_token,
+            &crate::app_state::PendingSignup {
                 email: email.to_string(),
                 email_normalized: normalized,
                 salt: salt.to_vec(),
                 argon2_params: params.clone(),
                 expires_at: Utc::now() + chrono::Duration::minutes(10),
             },
-        );
+        )
+        .await?;
 
         Ok(SignupInitResponse {
             signup_token,
@@ -101,22 +100,12 @@ impl AuthService {
         &self,
         req: SignupCompleteRequest,
     ) -> Result<AuthResponse, AppError> {
-        let pending = self
-            .pending_signups
-            .get(&req.signup_token)
-            .ok_or(AppError::BadRequest(
-                "invalid or expired signup token".to_string(),
-            ))?
-            .clone();
-
-        if pending.expires_at < Utc::now() {
-            drop(pending);
-            self.pending_signups.remove(&req.signup_token);
-            return Err(AppError::BadRequest("signup token expired".to_string()));
-        }
-
-        let pending = pending.clone();
-        drop(self.pending_signups.remove(&req.signup_token));
+        let pending =
+            self.take_pending_signup(&req.signup_token)
+                .await?
+                .ok_or(AppError::BadRequest(
+                    "invalid or expired signup token".to_string(),
+                ))?;
 
         let identity_pubkey = crypto::decode_b64(&req.identity_pubkey)?;
         let device_pubkey = crypto::decode_b64(&req.device_pubkey)?;
@@ -412,7 +401,7 @@ impl AuthService {
         })
     }
 
-       pub async fn refresh(&self, refresh_token: &str) -> Result<AuthResponse, AppError> {
+    pub async fn refresh(&self, refresh_token: &str) -> Result<AuthResponse, AppError> {
         let claims = self.jwt_keys.verify_refresh_token(refresh_token)?;
 
         let mut tx = self.db.begin().await?;
@@ -474,7 +463,7 @@ impl AuthService {
             .await
             .ok();
 
-            tx.commit().await?; 
+            tx.commit().await?;
 
             return Err(AppError::RefreshTokenReuse);
         }
@@ -593,6 +582,7 @@ impl AuthService {
         &self,
         user_id: Uuid,
         device_id: Uuid,
+        session_id: Uuid,
         req: PasswordChangeRequest,
     ) -> Result<(), AppError> {
         let new_wrapped_dek_nonce = crypto::decode_b64(&req.new_wrapped_dek_nonce)?;
@@ -612,6 +602,24 @@ impl AuthService {
         .bind(&new_wrapped_dek)
         .bind(&new_wrapped_dek_nonce)
         .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = now()
+             WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE devices SET revoked_at = now()
+             WHERE user_id = $1 AND device_id <> $2 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(device_id)
         .execute(&mut *tx)
         .await?;
 
@@ -658,23 +666,14 @@ impl AuthService {
                 return Err(AppError::Validation("full_name must be 1–100 chars".into()));
             }
         }
-        if let Some(ref url) = req.avatar_url {
-            if url.len() > 2048 || !url.starts_with("https://") {
-                return Err(AppError::Validation(
-                    "avatar_url must be a valid HTTPS URL".into(),
-                ));
-            }
-        }
 
         let affected = sqlx::query(
             "UPDATE users
          SET full_name = COALESCE($1, full_name),
-             avatar_url = COALESCE($2, avatar_url),
              updated_at = now()
-         WHERE user_id = $3 AND disabled_at IS NULL",
+         WHERE user_id = $2 AND disabled_at IS NULL",
         )
         .bind(req.full_name.as_deref())
-        .bind(req.avatar_url.as_deref())
         .bind(user_id)
         .execute(&self.db)
         .await?
@@ -734,6 +733,58 @@ impl AuthService {
             .await?;
 
         Ok(())
+    }
+    async fn insert_pending_signup(
+        &self,
+        token: &str,
+        p: &crate::app_state::PendingSignup,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO pending_signups
+                (signup_token, email, email_normalized, salt, argon2_params, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(token)
+        .bind(&p.email)
+        .bind(&p.email_normalized)
+        .bind(&p.salt)
+        .bind(&p.argon2_params)
+        .bind(p.expires_at)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// get + expiry-check + remove in ONE atomic database call.
+    async fn take_pending_signup(
+        &self,
+        token: &str,
+    ) -> Result<Option<crate::app_state::PendingSignup>, AppError> {
+        let row: Option<(
+            String,
+            String,
+            Vec<u8>,
+            serde_json::Value,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(
+            "DELETE FROM pending_signups
+             WHERE signup_token = $1 AND expires_at > now()
+             RETURNING email, email_normalized, salt, argon2_params, expires_at",
+        )
+        .bind(token)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.map(
+            |(email, email_normalized, salt, argon2_params, expires_at)| {
+                crate::app_state::PendingSignup {
+                    email,
+                    email_normalized,
+                    salt,
+                    argon2_params,
+                    expires_at,
+                }
+            },
+        ))
     }
 }
 

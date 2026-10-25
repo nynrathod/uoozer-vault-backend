@@ -18,13 +18,13 @@ use super::dto::*;
 
 /// Maximum chunks per file — prevents abuse via oversized chunk plans.
 const MAX_CHUNKS_PER_FILE: i32 = 50_000;
-/// Maximum file size allowed (500 GB — generous POC limit).
-const MAX_FILE_SIZE: i64 = 500 * 1024 * 1024 * 1024;
 
 pub struct FileService {
     db: PgPool,
     storage: StorageService,
     sse_channels: Arc<DashMap<Uuid, broadcast::Sender<SyncEvent>>>,
+    max_file_size: i64,
+    user_quota_bytes: i64,
 }
 
 impl FileService {
@@ -33,6 +33,8 @@ impl FileService {
             db: state.db.clone(),
             storage: state.storage.clone(),
             sse_channels: state.sse_channels.clone(),
+            max_file_size: state.config.storage.max_file_size_bytes,
+            user_quota_bytes: state.config.storage.user_quota_bytes,
         }
     }
 
@@ -57,11 +59,10 @@ impl FileService {
         .fetch_one(&self.db)
         .await?;
 
-        const USER_STORAGE_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
-        if current_usage + req.total_size > USER_STORAGE_QUOTA_BYTES {
+        if current_usage + req.total_size > self.user_quota_bytes {
             return Err(AppError::BadRequest(format!(
                 "storage quota exceeded. limit: {} bytes, used: {} bytes",
-                USER_STORAGE_QUOTA_BYTES, current_usage
+                self.user_quota_bytes, current_usage
             )));
         }
 
@@ -592,9 +593,14 @@ impl FileService {
         }
 
         let versions = sqlx::query_as::<_, FileVersionResponse>(
-            "SELECT version_id, version_number, total_size, total_chunks, is_active,
-                    NOT is_active AS is_uploading, created_at, created_by_device_id
-             FROM file_versions WHERE file_id = $1 ORDER BY version_number DESC",
+            r#"
+            SELECT version_id, version_number, total_size, total_chunks, is_active,
+                   ((SELECT COUNT(*) FROM file_chunks c
+                      WHERE c.version_id = file_versions.version_id) < total_chunks
+                   ) AS is_uploading,
+                   created_at, created_by_device_id
+            FROM file_versions WHERE file_id = $1 ORDER BY version_number DESC
+            "#,
         )
         .bind(file_id)
         .fetch_all(&self.db)
@@ -688,7 +694,7 @@ impl FileService {
                 "chunks array length does not match total_chunks".into(),
             ));
         }
-        if req.total_size < 0 || req.total_size > MAX_FILE_SIZE {
+        if req.total_size < 0 || req.total_size > self.max_file_size {
             return Err(AppError::BadRequest("invalid total_size".into()));
         }
 
@@ -754,7 +760,7 @@ impl FileService {
                 "chunks array length does not match total_chunks".into(),
             ));
         }
-        if req.total_size < 0 || req.total_size > MAX_FILE_SIZE {
+        if req.total_size < 0 || req.total_size > self.max_file_size {
             return Err(AppError::BadRequest("invalid total_size".into()));
         }
 
@@ -1212,8 +1218,7 @@ impl FileService {
     .fetch_one(&self.db)
     .await?;
 
-        const USER_STORAGE_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
-        if current_usage + total_size > USER_STORAGE_QUOTA_BYTES {
+        if current_usage + total_size > self.user_quota_bytes {
             return Err(AppError::BadRequest("storage quota exceeded".into()));
         }
 
@@ -1511,11 +1516,10 @@ impl FileService {
         .fetch_one(&self.db)
         .await?;
 
-        const USER_STORAGE_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
-        if current_usage + total_bulk_size > USER_STORAGE_QUOTA_BYTES {
+        if current_usage + total_bulk_size > self.user_quota_bytes {
             return Err(AppError::BadRequest(format!(
                 "storage quota exceeded. limit: {} bytes, used: {} bytes",
-                USER_STORAGE_QUOTA_BYTES, current_usage
+                self.user_quota_bytes, current_usage
             )));
         }
 
@@ -1848,8 +1852,8 @@ impl FileService {
         is_authenticated: bool,
     ) -> Result<Uuid, AppError> {
         let share: Option<(Uuid, String)> = sqlx::query_as(
-            "SELECT item_id, item_type FROM item_shares 
-             WHERE share_id = $1 AND revoked_at IS NULL 
+            "SELECT item_id, item_type FROM item_shares
+             WHERE share_id = $1 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > now())",
         )
         .bind(share_id)
@@ -1872,7 +1876,26 @@ impl FileService {
             if shared_item_id != file_id {
                 return Err(AppError::NotFound);
             }
+
+            let not_trashed: Option<bool> =
+                sqlx::query_scalar("SELECT (deleted_at IS NULL) FROM files WHERE file_id = $1")
+                    .bind(file_id)
+                    .fetch_optional(&self.db)
+                    .await?;
+            if not_trashed != Some(true) {
+                return Err(AppError::NotFound);
+            }
             return Ok(shared_item_id);
+        }
+
+        // item_type == "folder": the shared folder itself must not be trashed.
+        let folder_alive: Option<bool> =
+            sqlx::query_scalar("SELECT (deleted_at IS NULL) FROM folders WHERE folder_id = $1")
+                .bind(shared_item_id)
+                .fetch_optional(&self.db)
+                .await?;
+        if folder_alive != Some(true) {
+            return Err(AppError::NotFound);
         }
 
         let file_folder_id: Option<Uuid> = sqlx::query_scalar(
@@ -2050,6 +2073,20 @@ impl FileService {
             .bind(version_id)
             .execute(&mut *tx)
             .await?;
+
+        if !r2_keys.is_empty() {
+            sqlx::query(
+                r#"
+            INSERT INTO pending_storage_deletions (r2_key, user_id)
+            SELECT k, $2 FROM unnest($1::text[]) AS k
+            ON CONFLICT (r2_key) DO NOTHING
+            "#,
+            )
+            .bind(&r2_keys)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         audit::log(
             &mut *tx,

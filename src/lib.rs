@@ -24,19 +24,23 @@ pub async fn run(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }
 
 pub fn build_router(state: AppState) -> Router {
     let cors = state.config.cors.as_cors_layer();
 
+    // Health endpoint is not rate-limited.
+    let health_routes = Router::new().route("/health", axum::routing::get(health_check));
+
     let public_routes = Router::new()
         .nest(
             "/api/v1",
             features::auth::routes::public_router().merge(features::files::routes::public_router()),
         )
-        .route("/health", axum::routing::get(health_check))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             core::middleware::rate_limit_auth,
@@ -58,9 +62,11 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
+        .merge(health_routes)
         .merge(public_routes)
         .merge(protected_routes)
-        .layer(axum::middleware::from_fn(
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             core::middleware::add_security_headers,
         ))
         .layer(SetSensitiveHeadersLayer::new([

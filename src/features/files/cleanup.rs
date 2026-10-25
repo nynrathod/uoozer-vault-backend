@@ -113,6 +113,13 @@ impl CleanupService {
         Ok(res.rows_affected() as usize)
     }
 
+    pub async fn purge_expired_pending_signups(&self) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM pending_signups WHERE expires_at < now()")
+            .execute(&self.db)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn run_periodic_cleanup(self, interval_minutes: u64, older_than_hours: i64) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_minutes * 60));
         loop {
@@ -123,6 +130,110 @@ impl CleanupService {
             if let Err(e) = self.retry_pending_storage_deletions().await {
                 tracing::error!(error = ?e, "pending storage deletion retry failed");
             }
+            if let Err(e) = self.purge_expired_pending_signups().await {
+                tracing::error!(error = ?e, "pending signup purge failed");
+            }
         }
+    }
+
+    /// Hard-deletes files/folders trashed longer than `retention_days`.
+    /// Mirrors empty_trash, driven by the worker instead of the user.
+    pub async fn purge_expired_trash(&self, retention_days: i64) -> Result<usize, sqlx::Error> {
+        let cutoff = Utc::now() - chrono::Duration::days(retention_days);
+        let mut tx = self.db.begin().await?;
+
+        let rows: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+            r#"
+            WITH RECURSIVE trashed_tree AS (
+                SELECT folder_id FROM folders
+                WHERE deleted_at IS NOT NULL AND deleted_at < $1
+                UNION
+                SELECT f.folder_id FROM folders f
+                JOIN trashed_tree t ON f.parent_folder_id = t.folder_id
+            )
+            SELECT fi.file_id, fi.user_id FROM files fi
+            WHERE (fi.deleted_at IS NOT NULL AND fi.deleted_at < $1)
+               OR fi.folder_id IN (SELECT folder_id FROM trashed_tree)
+            "#,
+        )
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let file_ids: Vec<uuid::Uuid> = rows.iter().map(|(f, _)| *f).collect();
+
+        let chunk_rows: Vec<(String, uuid::Uuid)> = sqlx::query_as(
+            r#"
+            SELECT c.r2_key, f.user_id
+            FROM file_chunks c
+            JOIN file_versions v ON c.version_id = v.version_id
+            JOIN files f ON v.file_id = f.file_id
+            WHERE f.file_id = ANY($1)
+            "#,
+        )
+        .bind(&file_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !chunk_rows.is_empty() {
+            let keys: Vec<String> = chunk_rows.iter().map(|(k, _)| k.clone()).collect();
+            let owners: Vec<uuid::Uuid> = chunk_rows.iter().map(|(_, u)| *u).collect();
+            sqlx::query(
+                r#"INSERT INTO pending_storage_deletions (r2_key, user_id)
+                   SELECT k, u FROM unnest($1::text[], $2::uuid[]) AS t(k, u)
+                   ON CONFLICT (r2_key) DO NOTHING"#,
+            )
+            .bind(&keys)
+            .bind(&owners)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query("DELETE FROM item_shares WHERE item_id = ANY($1)")
+            .bind(&file_ids)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "DELETE FROM file_chunks WHERE version_id IN
+             (SELECT version_id FROM file_versions WHERE file_id = ANY($1))",
+        )
+        .bind(&file_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM file_versions WHERE file_id = ANY($1)")
+            .bind(&file_ids)
+            .execute(&mut *tx)
+            .await?;
+
+        let files_deleted = sqlx::query("DELETE FROM files WHERE file_id = ANY($1)")
+            .bind(&file_ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        sqlx::query(
+            r#"
+            WITH RECURSIVE doomed AS (
+                SELECT folder_id FROM folders
+                WHERE deleted_at IS NOT NULL AND deleted_at < $1
+                UNION
+                SELECT f.folder_id FROM folders f
+                JOIN doomed d ON f.parent_folder_id = d.folder_id
+            )
+            DELETE FROM folders WHERE folder_id IN (SELECT folder_id FROM doomed)
+            "#,
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(files_deleted as usize)
     }
 }

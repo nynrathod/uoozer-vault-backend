@@ -22,13 +22,22 @@ pub struct PendingSignup {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SyncEvent {
     pub seq: u64,
     pub event_type: String,
     pub resource_type: String,
     pub resource_id: Uuid,
     pub payload: serde_json::Value,
+}
+
+/// Wire format for cross-instance delivery via pg_notify.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WireEvent {
+    pub origin: Uuid, // originating instance — suppress echo of own notifications
+    pub user_id: Uuid,
+    #[serde(flatten)]
+    pub event: SyncEvent,
 }
 
 #[derive(Clone)]
@@ -41,8 +50,8 @@ pub struct AppState {
     pub sse_channels: Arc<DashMap<Uuid, broadcast::Sender<SyncEvent>>>,
     pub auth_rate_limiter: Arc<IpRateLimiter>,
     pub api_rate_limiter: Arc<UserRateLimiter>,
-    pub pending_signups: Arc<DashMap<String, PendingSignup>>,
     pub event_seq: Arc<AtomicU64>,
+    pub instance_id: Uuid,
 }
 
 impl AppState {
@@ -78,8 +87,8 @@ impl AppState {
             sse_channels,
             auth_rate_limiter,
             api_rate_limiter,
-            pending_signups: Arc::new(DashMap::new()),
             event_seq: Arc::new(AtomicU64::new(0)),
+            instance_id: Uuid::new_v4(),
         })
     }
 
@@ -107,8 +116,20 @@ impl AppState {
             .event_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         event.seq = seq;
+
+        // 1. Local instance delivery (unchanged).
         if let Some(tx) = self.sse_channels.get(&user_id) {
-            let _ = tx.send(event);
+            let _ = tx.send(event.clone());
         }
+
+        // 2. Cross-instance delivery via Postgres NOTIFY (fire-and-forget).
+        let db = self.db.clone();
+        let origin = self.instance_id;
+        let payload = serde_json::to_string(&WireEvent {
+            origin,
+            user_id,
+            event,
+        })
+        .unwrap_or_default();
     }
 }

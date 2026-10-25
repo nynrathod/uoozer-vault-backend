@@ -100,7 +100,7 @@ pub async fn change_password(
 ) -> Result<StatusCode, AppError> {
     req.validate()?;
     let svc = AuthService::new(&state);
-    svc.change_password(user.user_id, user.device_id, req)
+    svc.change_password(user.user_id, user.device_id, user.session_id, req)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -129,7 +129,16 @@ pub async fn get_me(
     user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
     let svc = AuthService::new(&state);
-    let profile = svc.get_user_profile(user.user_id).await?;
+    let mut profile = svc.get_user_profile(user.user_id).await?;
+
+    // Avatar is stored as an R2 key ("avatars/{uuid}") — mint a fresh
+    // presigned URL on every read so it never expires while in use.
+    if let Some(key) = profile.avatar_url.clone() {
+        if !key.starts_with("http") && state.storage.is_configured() {
+            profile.avatar_url = Some(state.storage.presign_get(&key).await?);
+        }
+    }
+
     Ok(Json(profile))
 }
 
@@ -168,12 +177,10 @@ pub async fn upload_avatar(
             let key = format!("avatars/{}", user.user_id);
 
             r2.upload_object(&key, data.to_vec()).await?;
+            let svc = AuthService::new(&state);
+            svc.update_avatar_url(user.user_id, key.clone()).await?;
 
             let url = r2.presign_get(&key).await?;
-
-            let svc = AuthService::new(&state);
-            svc.update_avatar_url(user.user_id, url.clone()).await?;
-
             return Ok(Json(serde_json::json!({ "avatar_url": url })));
         } else {
             return Err(AppError::ServiceUnavailable(

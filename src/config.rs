@@ -19,6 +19,8 @@ pub struct Settings {
     pub prelogin_pepper: String,
     #[serde(default)]
     pub jwt_private_key_pem: String,
+    #[serde(default)]
+    pub storage: StorageConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,10 +84,22 @@ impl CorsConfig {
             .collect();
 
         if origins.is_empty() {
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any)
+            // Explicit dev opt-in ONLY. Production must fail fast instead of
+            // silently allowing every origin.
+            let dev_any = std::env::var("UOOZER_ALLOW_ANY_CORS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if dev_any {
+                return CorsLayer::new()
+                    .allow_origin(Any)
+                    .allow_methods(Any)
+                    .allow_headers(Any);
+            }
+            panic!(
+                "cors.allowed_origins is empty — refusing to start with CORS wide open. \
+                 Set CORS_ALLOWED_ORIGINS (comma-separated), or \
+                 UOOZER_ALLOW_ANY_CORS=1 for local development only."
+            );
         } else {
             CorsLayer::new()
                 .allow_origin(origins)
@@ -119,6 +133,33 @@ impl CorsConfig {
 pub struct RateLimitConfig {
     pub auth_per_minute: u32,
     pub api_per_minute: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageConfig {
+    /// Per-user storage quota in bytes (default 10 GiB).
+    #[serde(default = "default_user_quota_bytes")]
+    pub user_quota_bytes: i64,
+    /// Max size of a single file in bytes (default 500 GiB).
+    #[serde(default = "default_max_file_size")]
+    pub max_file_size_bytes: i64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            user_quota_bytes: default_user_quota_bytes(),
+            max_file_size_bytes: default_max_file_size(),
+        }
+    }
+}
+
+fn default_user_quota_bytes() -> i64 {
+    10 * 1024 * 1024 * 1024
+}
+
+fn default_max_file_size() -> i64 {
+    500 * 1024 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize)]
