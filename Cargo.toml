@@ -94,6 +94,7 @@ utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }
 async-stream = "0.3"
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # HTTP test client
 axum-test = "16"
 reqwest = { version = "0.13", default-features = false, features = [
