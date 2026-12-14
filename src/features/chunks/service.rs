@@ -2,8 +2,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::core::error::AppError;
-use crate::storage::StorageService;
-use crate::storage::dto::ChunkUploadUrl;
+use crate::core::storage::StorageService;
+use crate::core::storage::dto::ChunkUploadUrl;
 
 use super::dto::*;
 

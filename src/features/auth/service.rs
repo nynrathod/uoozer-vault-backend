@@ -722,7 +722,7 @@ impl AuthService {
     pub async fn delete_avatar(
         &self,
         user_id: Uuid,
-        r2: &Arc<crate::storage::r2::R2Client>,
+        r2: &Arc<crate::core::storage::r2::R2Client>,
     ) -> Result<(), AppError> {
         let key = format!("avatars/{}", user_id);
         r2.delete_object(&key).await?;

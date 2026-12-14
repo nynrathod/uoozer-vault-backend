@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-pub use crate::storage::dto::{ChunkUploadUrl, DownloadChunkInfo};
+pub use crate::core::storage::dto::{ChunkUploadUrl, DownloadChunkInfo};
 
 // ── Create file (initiate upload) ─────────────────────────────
 

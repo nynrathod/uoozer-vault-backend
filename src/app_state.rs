@@ -10,8 +10,8 @@ use crate::config::Settings;
 use crate::core::crypto::JwtKeyPair;
 use crate::core::db::DbPool;
 use crate::core::middleware::{IpRateLimiter, UserRateLimiter};
-use crate::storage::StorageService;
-use crate::storage::r2::R2Client;
+use crate::core::storage::StorageService;
+use crate::core::storage::r2::R2Client;
 
 #[derive(Debug, Clone)]
 pub struct PendingSignup {

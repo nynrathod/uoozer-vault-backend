@@ -2,7 +2,14 @@ pub mod app_state;
 pub mod config;
 pub mod core;
 pub mod features;
-pub mod storage;
+
+// Compatibility re-export: the storage engine moved from the crate root to
+// core/ (`src/core/storage`), but the file-storage integration tests in
+// `tests/` (and any external code) keep importing the stable public path
+// `uoozer_vault_backend::storage::…`. Both paths resolve to the same module.
+// The `crate::` prefix is required: bare `core::storage` clashes with Rust's
+// built-in `core` crate.
+pub use crate::core::storage;
 
 use std::net::SocketAddr;
 
@@ -53,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
                 .merge(features::devices::routes::router())
                 .merge(features::folders::routes::router())
                 .merge(features::files::routes::router())
+                .merge(features::notes::routes::router())
                 .merge(features::chunks::routes::router())
                 .merge(features::sync::routes::router()),
         )

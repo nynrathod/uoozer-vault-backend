@@ -26,7 +26,7 @@ pub struct ResumeInfoResponse {
     pub missing_chunks: Vec<i32>,
     /// Fresh presigned PUT URLs for missing chunks.
     /// `None` if R2 is not configured (dev/test mode).
-    pub upload_urls: Option<Vec<crate::storage::dto::ChunkUploadUrl>>,
+    pub upload_urls: Option<Vec<crate::core::storage::dto::ChunkUploadUrl>>,
 }
 
 #[derive(Debug, Serialize)]

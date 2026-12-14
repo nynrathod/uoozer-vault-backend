@@ -12,7 +12,7 @@ use crate::core::crypto;
 use crate::core::error::AppError;
 use crate::features::audit;
 use crate::features::folders::service::FolderService;
-use crate::storage::StorageService;
+use crate::core::storage::StorageService;
 
 use super::dto::*;
 
