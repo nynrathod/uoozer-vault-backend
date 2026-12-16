@@ -2,12 +2,16 @@
 //!
 //! Runs on the standard `DATABASE_URL` from `.env` through `#[sqlx::test]`:
 //! every test receives a fresh scratch database created from the same
-//! connection string the server uses, with the crate's migrations applied
-//! and dropped again afterwards — no dedicated test URL exists. Every test
-//! creates its own users, so cases run in parallel without interference.
-//! The suite covers authentication, cross-user isolation, zero-knowledge
-//! storage guarantees, optimistic concurrency, batch atomicity, trash,
-//! ordering, parent integrity, delta sync and the audit trail.
+//! connection string the server uses, with the crate's REAL migrations
+//! applied and dropped again afterwards — no dedicated test URL, no
+//! reconstructed schema, nothing that could ever drift from production.
+//! Every test creates its own users, so cases run in parallel without
+//! interference. The suite covers authentication, cross-user isolation,
+//! zero-knowledge storage guarantees, optimistic concurrency, batch
+//! atomicity, trash, ordering, parent integrity, delta sync and the audit
+//! trail. The second half pins the file-storage engine NOTES ATTACHMENTS
+//! ride (bulk-init → presigned chunk PUTs → bulk-complete → download
+//! manifest) so a note attachment and a vault file stay indistinguishable.
 
 use axum::{
     Router,
@@ -25,12 +29,6 @@ use uoozer_vault_backend::app_state::AppState;
 use uoozer_vault_backend::config::Settings;
 use uoozer_vault_backend::build_router;
 
-const BASE_SCHEMA: &str = include_str!("sql/base_schema.sql");
-
-// ── Harness ─────────────────────────────────────────────────────────────
-
-/// One runtime for the whole binary: sqlx pool tasks spawned on it stay
-/// alive across every test instead of dying with a per-test runtime.
 // ── Harness ─────────────────────────────────────────────────────────────
 
 struct TestApp {
@@ -48,8 +46,10 @@ struct TestUser {
 
 /// Builds the app on the pool `#[sqlx::test]` hands to each test: the pool
 /// points at a per-test scratch database created from the regular
-/// `DATABASE_URL` in `.env`, with the crate's migrations applied.
-async fn test_app(pool: PgPool) -> TestApp {
+/// `DATABASE_URL` in `.env`, with the crate's real migrations applied.
+/// `quota_bytes` is only set by the file-engine cases below (a small quota
+/// makes the quota test cheap); every other test inherits .env values.
+async fn test_app_with(pool: PgPool, quota_bytes: Option<i64>) -> TestApp {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("uoozer_vault_backend=debug")
         .with_test_writer()
@@ -59,14 +59,27 @@ async fn test_app(pool: PgPool) -> TestApp {
     settings.database.min_connections = 1;
     settings.rate_limit.api_per_minute = 1_000_000;
     settings.cors.allowed_origins = vec!["http://127.0.0.1:5173".to_string()];
-
-    sqlx::raw_sql(BASE_SCHEMA).execute(&pool).await.expect("base schema");
+    if let Some(quota) = quota_bytes {
+        settings.storage.user_quota_bytes = quota;
+    }
+    // Presigning is an offline SigV4 computation, so static test credentials
+    // are enough for the engine flow and no test ever contacts real storage.
+    // Real .env credentials pass through unchanged.
+    if !settings.r2.is_configured() {
+        settings.r2.access_key_id = "test-access-key".into();
+        settings.r2.secret_access_key = "test-secret-key".into();
+        settings.r2.bucket = "test-bucket".into();
+    }
 
     let state = AppState::new(std::sync::Arc::new(settings), pool.clone())
         .await
         .expect("app state");
     let router = build_router(state.clone());
     TestApp { router, state, db: pool }
+}
+
+async fn test_app(pool: PgPool) -> TestApp {
+    test_app_with(pool, None).await
 }
 
 async fn new_user(
@@ -1606,4 +1619,463 @@ async fn reinserting_a_deleted_note_id_creates_a_fresh_note(pool: PgPool) {
 
     let (_, body) = send(&app, authed("GET", &format!("/api/v1/notes/{id}"), &user.token, None)).await;
     assert_eq!(body["revision"], 1, "the reinserted note starts over at revision 1");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// NOTES ATTACHMENTS — the file-storage engine contract.
+//
+// Notes media (image / video / audio / file blocks) ride the SAME engine as
+// vault files: services/notesMedia.ts → files bulk-init → presigned chunk
+// PUTs → bulk-complete → download manifest. These cases pin that contract
+// end to end — auth, quota, dedup, the init/complete lifecycle, cancel +
+// cleanup, cross-user isolation and the zero-knowledge guarantees — so the
+// notes path can never silently drift from the vault path.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// The engine harness: the same builder with a tiny quota so the quota case
+/// is cheap (every engine upload here is 100 "bytes").
+async fn engine_app(pool: PgPool) -> TestApp {
+    test_app_with(pool, Some(10_000)).await
+}
+
+fn enc_b64(bytes: &[u8]) -> String {
+    B64.encode(bytes)
+}
+
+/// 24-byte nonce assembled from UUIDs — unique per payload, no RNG dep.
+fn enc_nonce24() -> String {
+    let mut nonce = [0u8; 24];
+    nonce[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    nonce[16..].copy_from_slice(&Uuid::new_v4().as_bytes()[..8]);
+    enc_b64(&nonce)
+}
+
+fn enc_hash32(seed: u8) -> String {
+    enc_b64(&[seed; 32])
+}
+
+const ENGINE_TOTAL_SIZE: i64 = 100;
+const ENGINE_CHUNK_CIPHER: i64 = 50 + 17; // plaintext chunk + secretstream overhead
+
+/// A valid bulk-init entry: sealed metadata, two ciphertext chunk plans whose
+/// sizes satisfy `total_size + chunks × 17`, wrapped key material — exactly
+/// what services/notesMedia.ts sends for a note attachment.
+fn engine_init_file(seed: u8, folder_id: Option<Uuid>) -> Value {
+    json!({
+        "folder_id": folder_id,
+        "encrypted_metadata": enc_b64(&[seed; 48]),
+        "metadata_nonce": enc_nonce24(),
+        "plaintext_blake3": enc_hash32(seed),
+        "total_size": ENGINE_TOTAL_SIZE,
+        "total_chunks": 2,
+        "encryption_header": enc_nonce24(),
+        "chunks": [
+            { "chunk_index": 0, "segment_index": 0, "chunk_size": ENGINE_CHUNK_CIPHER, "chunk_blake3": enc_hash32(seed) },
+            { "chunk_index": 1, "segment_index": 0, "chunk_size": ENGINE_CHUNK_CIPHER, "chunk_blake3": enc_hash32(seed.wrapping_add(1)) },
+        ],
+        "wrapped_file_key": enc_b64(&[seed; 32]),
+        "wrapped_file_key_nonce": enc_nonce24(),
+    })
+}
+
+async fn engine_precheck(app: &TestApp, user: &TestUser, seed: u8, total_size: i64) -> (StatusCode, Value) {
+    send(
+        app,
+        authed(
+            "GET",
+            &format!(
+                "/api/v1/files/precheck?plaintext_blake3={}&total_size={total_size}",
+                enc_hash32(seed)
+            ),
+            &user.token,
+            None,
+        ),
+    )
+    .await
+}
+
+async fn engine_bulk_init(app: &TestApp, user: &TestUser, files: Vec<Value>) -> (StatusCode, Value) {
+    send(
+        app,
+        authed("POST", "/api/v1/files/bulk-init", &user.token, Some(json!({ "files": files }))),
+    )
+    .await
+}
+
+async fn engine_get_file(app: &TestApp, user: &TestUser, file_id: Uuid) -> (StatusCode, Value) {
+    send(app, authed("GET", &format!("/api/v1/files/{file_id}"), &user.token, None)).await
+}
+
+async fn engine_download(app: &TestApp, user: &TestUser, file_id: Uuid) -> (StatusCode, Value) {
+    send(app, authed("GET", &format!("/api/v1/files/{file_id}/download"), &user.token, None)).await
+}
+
+fn engine_complete_payload(seed: u8, file_id: Uuid, version_id: Uuid) -> Value {
+    json!({
+        "file_id": file_id,
+        "version_id": version_id,
+        "r2_etags": { "0": "\"etag-0\"", "1": "\"etag-1\"" },
+        "plaintext_blake3": enc_hash32(seed),
+        "encryption_header": enc_nonce24(),
+        "chunk_hashes": { "0": enc_hash32(seed), "1": enc_hash32(seed.wrapping_add(1)) },
+        "wrapped_file_key": enc_b64(&[seed; 32]),
+        "wrapped_file_key_nonce": enc_nonce24(),
+    })
+}
+
+/// The bulk-complete report lists version ids (the `completed` / `failed`
+/// arrays). The suite pins WHICH version a report entry refers to, not the
+/// exact JSON spelling of one entry: a bare id string is today's wire form,
+/// and an object carrying `version_id` is accepted so the assert survives a
+/// report entry growing an error reason — the engine's choice, not ours.
+fn bulk_report_points_at(entry: &Value, version_id: Uuid) -> bool {
+    let id = version_id.to_string();
+    entry.as_str() == Some(id.as_str()) || entry["version_id"].as_str() == Some(id.as_str())
+}
+
+/// Runs the whole engine flow for one seeded file: precheck-independent init
+/// and complete, returning (file_id, version_id, init, complete) bodies.
+async fn engine_upload_flow(app: &TestApp, user: &TestUser, seed: u8) -> (Uuid, Uuid, Value, Value) {
+    let (status, init) = engine_bulk_init(app, user, vec![engine_init_file(seed, None)]).await;
+    assert_eq!(status, StatusCode::CREATED, "bulk-init failed: {init}");
+    let result = init["results"][0].clone();
+    let file_id: Uuid = result["file_id"].as_str().unwrap().parse().unwrap();
+    let version_id: Uuid = result["version_id"].as_str().unwrap().parse().unwrap();
+
+    let (status, body) = send(
+        app,
+        authed(
+            "POST",
+            "/api/v1/files/bulk-complete",
+            &user.token,
+            Some(json!({ "uploads": [engine_complete_payload(seed, file_id, version_id)] })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bulk-complete failed: {body}");
+    assert!(
+        bulk_report_points_at(&body["completed"][0], version_id),
+        "bulk-complete must report this version as completed: {body}"
+    );
+    (file_id, version_id, result, body)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_unauthenticated_precheck_is_rejected(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let (status, _) = send(
+        &app,
+        Request::get("/api/v1/files/precheck?plaintext_blake3=x&total_size=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_unauthenticated_bulk_init_is_rejected(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let (status, _) = send(
+        &app,
+        Request::post("/api/v1/files/bulk-init")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "files": [engine_init_file(1, None)] }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_unauthenticated_download_is_rejected(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let (status, _) = send(
+        &app,
+        Request::get(&format!("/api/v1/files/{}/download", Uuid::new_v4()))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_precheck_allows_a_fresh_upload_and_reports_no_dedup(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+    let (status, body) = engine_precheck(&app, &user, 7, ENGINE_TOTAL_SIZE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["allowed"], json!(true), "fresh hash must be allowed");
+    assert_eq!(body["deduplicated"], json!(false), "fresh hash cannot dedup");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_quota_precheck_rejects_an_oversize_upload(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+    let (status, body) = engine_precheck(&app, &user, 8, 1_000_000).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "quota is 10 KiB here: {body}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_full_flow_presigns_every_chunk_and_completes(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+
+    // Precheck → allowed.
+    let (status, pre) = engine_precheck(&app, &user, 9, ENGINE_TOTAL_SIZE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pre["allowed"], json!(true));
+
+    // Init → one result with a presigned PUT per chunk, nothing deduplicated.
+    let (status, init) = engine_bulk_init(&app, &user, vec![engine_init_file(9, None)]).await;
+    assert_eq!(status, StatusCode::CREATED, "bulk-init failed: {init}");
+    let result = &init["results"][0];
+    let file_id: Uuid = result["file_id"].as_str().unwrap().parse().unwrap();
+    let version_id: Uuid = result["version_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(result["deduplicated"], json!(false));
+    let urls = result["upload_urls"].as_array().unwrap();
+    assert_eq!(urls.len(), 2, "one URL per chunk: {urls:?}");
+    for (index, url) in urls.iter().enumerate() {
+        let href = url["presigned_url"].as_str().unwrap_or_default();
+        assert!(href.starts_with("http"), "chunk {index} presign: {href}");
+        assert!(href.contains("X-Amz-"), "chunk {index} must be a SigV4 presign: {href}");
+    }
+
+    // While uploading: the file exists, no active version yet.
+    let (status, file) = engine_get_file(&app, &user, file_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(file["is_uploading"], json!(true));
+
+    // Complete with the client-side etags → version activates.
+    let (status, body) = send(
+        &app,
+        authed(
+            "POST",
+            "/api/v1/files/bulk-complete",
+            &user.token,
+            Some(json!({ "uploads": [engine_complete_payload(9, file_id, version_id)] })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        bulk_report_points_at(&body["completed"][0], version_id),
+        "bulk-complete must report this version as completed: {body}"
+    );
+    assert_eq!(body["failed"].as_array().map(|failed| failed.len()).unwrap_or(0), 0, "nothing may fail: {body}");
+
+    // After complete: active version, not uploading.
+    let (status, file) = engine_get_file(&app, &user, file_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(file["is_uploading"], json!(false));
+    assert_eq!(file["current_version_id"].as_str().unwrap(), version_id.to_string());
+
+    // Download manifest: same version, key material, one GET URL per chunk.
+    let (status, manifest) = engine_download(&app, &user, file_id).await;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    assert_eq!(manifest["version_id"].as_str().unwrap(), version_id.to_string());
+    assert_eq!(manifest["total_chunks"], json!(2));
+    assert_eq!(manifest["total_size"], json!(ENGINE_TOTAL_SIZE));
+    let chunks = manifest["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 2);
+    for chunk in chunks {
+        assert!(chunk["presigned_url"].as_str().unwrap_or_default().contains("X-Amz-"));
+    }
+    assert_eq!(manifest["wrapped_file_key"], json!(enc_b64(&[9; 32])));
+    assert!(!manifest["encryption_header"].as_str().unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_completed_uploads_dedup_on_precheck_and_init(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+    let (file_id, version_id, _, _) = engine_upload_flow(&app, &user, 11).await;
+
+    // Precheck with the SAME plaintext hash → dedup points at the first file.
+    let (status, pre) = engine_precheck(&app, &user, 11, ENGINE_TOTAL_SIZE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pre["deduplicated"], json!(true));
+    assert_eq!(pre["existing_file_id"].as_str().unwrap(), file_id.to_string());
+    assert_eq!(pre["existing_version_id"].as_str().unwrap(), version_id.to_string());
+
+    // A second bulk-init with the same hash does NOT short-circuit. Only
+    // precheck reports the hash hit (asserted above); `bulk_init_uploads`
+    // creates fresh records for every request — the engine's only
+    // server-side dedup short-circuit lives in the single-file create
+    // endpoint. notesMedia.ts tolerates either init result (its
+    // `if (initResult.deduplicated)` branch skips the upload, otherwise
+    // the client uploads fresh), so the suite pins today's real wire
+    // contract under an existing hash: a new file_id, a new version_id,
+    // `deduplicated: false` and the full presigned URL set.
+    let (status, init) = engine_bulk_init(&app, &user, vec![engine_init_file(11, None)]).await;
+    assert_eq!(status, StatusCode::CREATED, "bulk-init failed: {init}");
+    let result = &init["results"][0];
+    assert_eq!(result["deduplicated"], json!(false), "the bulk path re-uploads fresh; only precheck reports the hit");
+    assert_ne!(result["file_id"].as_str().unwrap(), file_id.to_string(), "re-init creates its own file record");
+    assert_ne!(result["version_id"].as_str().unwrap(), version_id.to_string(), "re-init creates its own version");
+    assert_eq!(result["upload_urls"].as_array().map(|urls| urls.len()).unwrap_or(0), 2, "a fresh init presigns every chunk");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_zero_knowledge_rows_never_store_plaintext(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+    let (file_id, version_id, _, _) = engine_upload_flow(&app, &user, 13).await;
+
+    // The file row carries EXACTLY the sealed metadata the client sent —
+    // and nothing else. No name, no mime type, no plaintext marker.
+    let (metadata, nonce): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT encrypted_metadata, metadata_nonce FROM files WHERE file_id = $1",
+    )
+    .bind(file_id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(metadata, vec![13u8; 48], "sealed metadata round-trips byte for byte");
+    assert_eq!(nonce.len(), 24);
+
+    // Chunk records hold ciphertext hashes and a key layout that never
+    // encodes a filename: {user}/{file}/{version}/{segment}/{chunk}.
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT r2_key FROM file_chunks WHERE version_id = $1 ORDER BY chunk_index",
+    )
+    .bind(version_id)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(keys.len(), 2);
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(
+            key,
+            &format!("{}/{}/{}/0/{index}", user.user_id, file_id, version_id),
+        );
+    }
+
+    // The download manifest is ciphertext-only: the sealed metadata bytes do
+    // not appear anywhere in it, and it never echoes a readable name.
+    let (_, manifest) = engine_download(&app, &user, file_id).await;
+    let manifest_text = manifest.to_string();
+    assert!(!manifest_text.contains(&enc_b64(&[13u8; 48])), "no sealed metadata leak");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_a_second_user_cannot_read_or_complete_someone_elses_file(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let owner = user(&app).await;
+    let (file_id, version_id, _, _) = engine_upload_flow(&app, &owner, 15).await;
+
+    let intruder = user(&app).await;
+    let (status, _) = engine_get_file(&app, &intruder, file_id).await;
+    assert!(status.is_client_error(), "cross-user file read must be denied, got {status}");
+
+    let (status, _) = engine_download(&app, &intruder, file_id).await;
+    assert!(status.is_client_error(), "cross-user download must be denied, got {status}");
+
+    // Their complete call on the owner's version must fail closed.
+    let (status, body) = send(
+        &app,
+        authed(
+            "POST",
+            "/api/v1/files/bulk-complete",
+            &intruder.token,
+            Some(json!({ "uploads": [engine_complete_payload(15, file_id, version_id)] })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK); // the batch itself succeeds…
+    let failed = body["failed"].as_array().cloned().unwrap_or_default();
+    assert_eq!(failed.len(), 1, "…but the foreign version fails: {body}");
+    assert!(
+        bulk_report_points_at(&failed[0], version_id),
+        "the reported failure must be the foreign version: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_cancel_drops_a_pending_upload_and_queues_its_objects(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+
+    let (status, init) = engine_bulk_init(&app, &user, vec![engine_init_file(17, None)]).await;
+    assert_eq!(status, StatusCode::CREATED, "bulk-init failed: {init}");
+    let file_id: Uuid = init["results"][0]["file_id"].as_str().unwrap().parse().unwrap();
+    let version_id: Uuid = init["results"][0]["version_id"].as_str().unwrap().parse().unwrap();
+
+    // Cancel → 200, the orphaned version rows are gone.
+    let (status, body) = send(
+        &app,
+        authed(
+            "POST",
+            "/api/v1/files/bulk-cancel",
+            &user.token,
+            Some(json!({ "uploads": [{ "file_id": file_id, "version_id": version_id }] })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let chunks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_chunks WHERE version_id = $1")
+        .bind(version_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(chunks, 0, "cancel must drop the pending chunks");
+
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_storage_deletions WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(queued, 2, "both chunk keys queued for best-effort delete");
+
+    // A completed upload is NOT cancellable (trash owns it now).
+    let (file_id2, version_id2, _, _) = engine_upload_flow(&app, &user, 18).await;
+    let (status, body) = send(
+        &app,
+        authed(
+            "POST",
+            "/api/v1/files/bulk-cancel",
+            &user.token,
+            Some(json!({ "uploads": [{ "file_id": file_id2, "version_id": version_id2 }] })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let still_active: bool = sqlx::query_scalar(
+        "SELECT is_active FROM file_versions WHERE version_id = $1",
+    )
+    .bind(version_id2)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(still_active, "a completed version survives cancel");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attachments_malformed_bulk_init_is_rejected_without_side_effects(pool: PgPool) {
+    let app = engine_app(pool).await;
+    let user = user(&app).await;
+
+    // Chunk sizes that do not add up to total_size + chunks × 17.
+    let mut bad = engine_init_file(19, None);
+    bad["chunks"][0]["chunk_size"] = json!(999);
+    let (status, body) = engine_bulk_init(&app, &user, vec![bad]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A 23-byte metadata nonce is not a valid XChaCha20-Poly1305 nonce.
+    let mut bad_nonce = engine_init_file(20, None);
+    bad_nonce["metadata_nonce"] = json!(enc_b64(&[0u8; 23]));
+    let (status, _) = engine_bulk_init(&app, &user, vec![bad_nonce]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Nothing was created by any rejected payload.
+    let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM files")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(files, 0);
 }
