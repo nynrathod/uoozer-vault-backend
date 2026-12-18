@@ -1,6 +1,7 @@
 //! Unit tests for the notes wire format.
 //! These run without a database; the end-to-end suite lives in
-//! `tests/notes_api.rs` and activates when `TEST_DATABASE_URL` is set.
+//! `tests/notes_api.rs` and runs on the standard `DATABASE_URL` through
+//! `#[sqlx::test]` — fresh scratch database per test, dropped afterwards.
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};

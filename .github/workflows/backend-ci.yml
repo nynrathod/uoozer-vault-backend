@@ -47,6 +47,16 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
         env:
+          # tests/notes_api.rs runs on #[sqlx::test]: at runtime it loads a
+          # local .env when one exists (why local runs pass with nothing
+          # exported), then resolves the Postgres server from DATABASE_URL
+          # and creates a throwaway scratch database per test — real
+          # migrations applied, dropped afterwards. Without this variable
+          # every fixture dies before any SQL runs: a full suite "fails"
+          # in ~0.01s while local stays green.
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/vault_test
+          # Kept as-is: nothing in this crate reads TEST_DATABASE_URL, but
+          # it stays so any harness outside this delivery keeps working.
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/vault_test
 
   build-and-deploy:
