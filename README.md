@@ -1,115 +1,114 @@
-# Uoozer Vault
+# Uoozer Vault Backend
 
-Zero-knowledge file storage. Files are encrypted in your browser before they ever touch a server, and the backend is built so it can't read them even if it wanted to.
+Zero-knowledge file and note vault. The server brokers **client-encrypted
+blobs only**: it never holds a key, never sees plaintext, and stores just
+enough non-sensitive metadata (hashes, nonces, layout flags) to list,
+dedup and sync data. If the database leaks, user data stays encrypted.
 
-It looks and feels like a normal cloud drive - folders, uploads, trash, share links. Underneath, the server is deliberately kept dumb: it stores ciphertext in object storage, encrypted metadata in Postgres, and handles logins. That's all it can do. If the whole database and the entire bucket were dumped tomorrow, whoever did it would walk away with file sizes and timestamps.
+- **Files** — chunked, resumable, versioned uploads to Cloudflare R2 with
+  same-user dedup (client-computed BLAKE3) and per-file wrapped keys.
+- **Folders** — encrypted metadata trees with cycle-safe moves.
+- **Notes** — zero-knowledge envelopes with optimistic concurrency
+  (`revision`) and delta sync.
+- **Shares** — public or token-gated links carrying a re-wrapped payload.
+- **Auth** — Argon2id (client-side KDF) + bcrypt Auth Key verification,
+  Ed25519 JWT access tokens, rotating refresh tokens with reuse detection,
+  device management.
 
-The project lives in three repos; this README ships in all of them.
+## Stack
 
-- **Main repo** - docs, issues, and planning. [Link](https://github.com/nynrathod/uoozer-vault-workspace)
-- **Backend** - Rust, Axum, sqlx, Postgres. The API, presigning, cleanup worker. [Link](https://github.com/nynrathod/uoozer-vault-backend)
-- **Frontend** - React 19 + TypeScript + Vite. All UI, all crypto. [Link](https://github.com/nynrathod/uoozer-vault-frontend)
-  
-	
-## How the encryption works
+Rust (edition 2024) · Axum 0.8 · SQLx 0.9 + PostgreSQL · Cloudflare R2
+(S3-compatible) · deployed on Cloud Run.
 
-All of it runs client-side, in a dedicated web worker, on libsodium primitives - no custom crypto.
-
-1. Your password goes through **Argon2id** in the browser: 64 MiB of memory, 3 iterations, 4 lanes. The exact parameters are served by the backend at login, so they can be raised later without stranding existing accounts.
-2. The derived key material is split in two: a **master key** that never leaves the browser, and an **auth key**, which is the only thing the server ever sees. The server bcrypt-hashes the auth key before storing it, so even that doesn't sit in the database as-is.
-3. Every account gets a random **data encryption key** (DEK), wrapped under a key derived from the master key. Only the wrapped DEK is stored server-side - that's how the vault unlocks on a second device without the server learning anything. Signup also generates a one-time **recovery key** with its own wrapped copy of the DEK: the only way back in if the password is ever lost. Lose both the password and the recovery key, and the data is gone.
-4. Files are split into **4 MB chunks**, streamed through **XChaCha20-Poly1305** secretstream, and hashed with **BLAKE3** - once per chunk, once over the whole plaintext. Each file is encrypted under its own random **file key**, which the account DEK wraps - the DEK only ever touches keys and metadata, never raw file bytes. Chunk hashes enable dedup and tamper detection.
-5. File names and folder structures are **encrypted too**. The rows in Postgres are ciphertext.
-6. Chunks upload **directly to Cloudflare R2** through short-lived presigned URLs (1 hour TTL). The backend never proxies a single file byte.
-7. Public share links carry the file key in the URL **fragment** (`#k=...`). Fragments are never sent to any server, so even a shared file stays unreadable to the backend.
-
-The whole chain in one picture:
-
-```text
-password
-  │ Argon2id
-  ├─► auth key ─────► server (the only thing it ever learns)
-  └─► master key ──unwraps──► account DEK ──unwraps──► file key ──encrypts──► your files
-```
-
-The file key encrypts data, the account DEK protects file keys and metadata, the master key protects the DEK, the password protects the master key - and the server sits outside the entire chain.
-
-One deliberate limitation: dedup only works within your own account. Two different users uploading the same file will never produce matching ciphertext, because every vault has its own DEK - cross-user dedup is impossible by design. That's the point.
-
-## Architecture
-
-```
-┌────────────────────────────────┐
-│            browser             │
-│   React + TS, crypto worker    │
-│    all crypto in libsodium     │
-└───────┬────────────────┬───────┘
-        │                │
-        │ metadata,      │  4 MB encrypted chunks,
-        │ keys, SSE      │  straight to storage via
-        │                │  short-lived presigned URLs
-        ▼                ▼
-┌──────────────┐  ┌──────────────┐
-│   backend    │  │  R2 bucket   │
-│ Rust / Axum  │  │ ciphertext,  │
-│     sqlx     │  │ nothing else │
-└───────┬──────┘  └──────────────┘
-        │
-        ▼
-┌──────────────┐
-│   Postgres   │
-│  encrypted   │
-│   metadata   │
-└──────────────┘
-```
-
-## What works today
-
-- Folders, chunked uploads (concurrent, resumable), downloads
-- Trash with restore and permanent delete
-- Public share links
-- Same-user dedup - skip re-uploading files you already have
-- In-browser previews of documents and epubs, decrypted locally first
-- A Playwright benchmark suite for the upload engine: throughput at 1/5/10 GB, resume, tamper detection, retry idempotency, tenant isolation, crash recovery (`npm run bench:tp10`, `npm run bench:crash`, ...)
-
-
-## Running it locally
-
-**Backend** - you need Rust and a Postgres database it can reach.
-
-Create a `.env` next to the crate:
-
-```env
-DATABASE_URL=postgres://user:pass@localhost:5432/uoozer_vault
-CORS_ALLOWED_ORIGINS=http://localhost:5173
-R2_ACCOUNT_ID=...
-R2_ACCESS_KEY_ID=...
-R2_SECRET_ACCESS_KEY=...
-R2_BUCKET=uoozer-vault-dev
-R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
-```
-
-Then:
+## Quickstart
 
 ```bash
-cargo run
+cp .env.example .env            # fill in DATABASE_URL and secrets
+docker compose up               # backend + MinIO (S3 stand-in)
 ```
 
-Migrations run automatically on boot. On first start in dev the backend generates an Ed25519 signing key and writes it to `dev_jwt_key.pem` - keep that file around (or set `JWT_PRIVATE_KEY_PEM`) so restarting doesn't log you out. The server listens on `0.0.0.0:8080`; defaults live in `config/default.toml`, and anything can be overridden with `UOOZER_`-prefixed env vars, e.g. `UOOZER_SERVER__PORT=9090`.
-
-**Frontend** - Node and npm:
+Or natively:
 
 ```bash
-npm install
-npm run dev
+cargo run --release             # needs a reachable PostgreSQL
 ```
 
-Set `VITE_API_BASE_URL` (and `VITE_SSE_BASE_URL` if SSE runs on its own origin) when the backend isn't on the same origin. `npm run build` for production, `npm run lint` for oxlint.
+The server reads `config/default.toml`, then `UOOZER_*` env vars, then the
+conventional names (`DATABASE_URL`, `CORS_ALLOWED_ORIGINS`, `R2_*`,
+`JWT_PRIVATE_KEY_PEM`, `PRELOGIN_PEPPER`). Production refuses to start
+without a real JWT key, a real pepper and explicit CORS origins
+(see `src/config.rs` → `Settings::validate`).
 
-## Deployment
+## Testing
 
-The backend ships with Terraform targeting Google Cloud Run: Artifact Registry for images, Secret Manager holding the JWT key and R2 credentials, Workload Identity for access. The frontend builds to static files - any static host or CDN works. Postgres can be Cloud SQL or anything reachable.
+Tests need PostgreSQL; every suite spins the real router.
+
+```bash
+export TEST_DATABASE_URL=postgres://postgres:admin@localhost:5432/uoozer_vault
+export CORS_ALLOWED_ORIGINS=http://localhost:5173
+cargo test
+```
+
+- `tests/<feature>/` — API tests per feature (`auth/`, `files/`, `folders/`,
+  `notes/`, `shares/`, `devices/`, `sync/`, `audit/`).
+- `tests/http/` — middleware, rate limits and the error envelope format.
+- `tests/crypto/` — crypto primitives incl. property tests.
+- `tests/e2e/` — full flows; storage-dependent tests run only with
+  `RUN_E2E_STORAGE_TESTS=1` and MinIO up.
+- `tests/stress/` — k6 load script. `tests/bruno-collection/` — manual API
+  exploration.
+
+## Layout
+
+```
+src/
+  main.rs           # bootstrap: config → JWT key → DB → serve
+  lib.rs            # run(), router composition
+  config.rs         # Settings + env mapping + startup validation
+  app_state.rs      # shared state (db, storage, jwt, sync hub, limiters)
+  core/
+    error.rs        # AppError — the one error funnel
+    db.rs           # pool factory
+    sealed.rs       # ZK wire primitives (single source for every feature)
+    crypto/         # jwt · passwords · hashing
+    http/           # auth middleware · headers · rate limits · logging
+    storage/        # R2 client · Storage facade · key layout
+  features/
+    auth/            devices/         files/
+    folders/         notes/           shares/
+    sync/            audit/
+migrations/          # versioned history, one file per schema change
+```
+
+Feature layout convention: `dto.rs` (wire + validation) · `service.rs`
+(business logic) · `handlers.rs` · `routes.rs`. Chunk endpoints live in
+`features/files` — chunks are the transport detail of a file version.
+
+## Zero-knowledge invariants
+
+- Client encrypts everything (XChaCha20-Poly1305); server does structural
+  validation only (`core/sealed.rs`).
+- Nonces are exactly 24 bytes; a unique index enforces one nonce per user
+  across all notes, so nonce reuse cannot be persisted.
+- Refresh tokens are stored as SHA-256 hashes, rotated on every use;
+  replaying a rotated token revokes the whole chain.
+- Every file/chunk key starts with the owner's UUID; downloads are
+  user-scoped, filtered SQL.
+
+## Cloud Run notes
+
+Deployed as a **single instance** (max-instances 1) to stay inside the free
+tier and keep SSE delivery correct — the sync hub fans out in-process.
+See `src/features/sync/mod.rs` before scaling horizontally.
 
 ## Status
 
 This is a working POC, not a finished product. It has not been security-audited, and I am not a cryptographer. The primitives are boring on purpose - libsodium, BLAKE3, Argon2id - but the surrounding engineering (session revocation, key rotation, edge cases) is exactly the part audits tend to find problems in. Don't keep the only copy of anything important on it yet.
+
+### AI Disclosure
+
+This project was developed with the assistance of AI tools. All AI-generated output was reviewed, adapted, and integrated into the project as needed.
+
+## License
+
+AGPL-3.0-or-later.
