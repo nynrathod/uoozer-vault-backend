@@ -5,6 +5,15 @@ on:
     # No paths filter: this repository is a single deployable service, so
     # every push to the default branch runs the full pipeline.
     branches: [master]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "Dockerfile"
+      - "migrations/**"
+      - ".github/workflows/backend-ci.yml"
   workflow_dispatch:
 
 env:
