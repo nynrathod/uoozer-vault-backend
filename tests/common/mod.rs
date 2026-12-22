@@ -78,6 +78,10 @@ pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
     settings.rate_limit.auth_per_minute = 5;
     settings.rate_limit.api_per_minute = 10;
 
+    // Same origin the notes fixture pins: keeps the suite independent of
+    // any local .env files.
+    settings.cors.allowed_origins = vec!["http://127.0.0.1:5173".to_string()];
+
     // If this env var is set, use real MinIO for E2E tests
     if std::env::var("RUN_E2E_STORAGE_TESTS").is_ok() {
         settings.r2.access_key_id = "minioadmin".to_string();

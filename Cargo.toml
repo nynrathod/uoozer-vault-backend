@@ -10,10 +10,10 @@ license = "AGPL-3.0-or-later"
 axum = { version = "0.8", features = ["multipart", "tokio"] }
 tokio = { version = "1.53", features = ["full"] }
 tower-http = { version = "0.7", features = [
-	"cors",
-	"compression-gzip",
-	"catch-panic",
-	"sensitive-headers",
+        "cors",
+        "compression-gzip",
+        "catch-panic",
+        "sensitive-headers",
 ] }
 http = "1.4"
 

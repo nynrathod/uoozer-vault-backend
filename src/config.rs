@@ -133,9 +133,16 @@ impl CorsConfig {
     pub fn as_cors_layer(&self) -> tower_http::cors::CorsLayer {
         use tower_http::cors::{Any, CorsLayer};
 
-        // `Settings::validate` already rejected the empty-without-opt-in
-        // combination, so this only branches on an explicit opt-in.
         if self.allowed_origins.is_empty() {
+            // Explicit dev opt-in ONLY. Production must fail fast instead of
+            // silently allowing every origin.
+            if !self.allow_any_origin {
+                panic!(
+                    "cors.allowed_origins is empty — refusing to start with CORS wide open. \
+                     Set CORS_ALLOWED_ORIGINS (comma-separated), or \
+                     UOOZER_ALLOW_ANY_CORS=1 for local development only."
+                );
+            }
             return CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
@@ -340,14 +347,11 @@ impl Settings {
                     "UOOZER_ALLOW_ANY_CORS must never be enabled in production",
                 ));
             }
-        }
-
-        if self.cors.allowed_origins.is_empty() && !self.cors.allow_any_origin {
-            return Err(figment::Error::from(
-                "cors.allowed_origins is empty — refusing to start with CORS wide open. \
-                 Set CORS_ALLOWED_ORIGINS (comma-separated), or \
-                 UOOZER_ALLOW_ANY_CORS=1 for local development only.",
-            ));
+            if self.cors.allowed_origins.is_empty() {
+                return Err(figment::Error::from(
+                    "CORS_ALLOWED_ORIGINS must be set to explicit origins in production",
+                ));
+            }
         }
 
         Ok(())
