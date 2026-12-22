@@ -12,8 +12,9 @@ pub fn router() -> Router<AppState> {
         .route("/notes", get(handlers::list_notes))
         .route(
             "/notes/batch",
-            post(handlers::apply_note_batch)
-                .layer(DefaultBodyLimit::max(super::handlers::NOTE_BODY_LIMIT_BYTES)),
+            post(handlers::apply_note_batch).layer(DefaultBodyLimit::max(
+                super::handlers::NOTE_BODY_LIMIT_BYTES,
+            )),
         )
         .route(
             "/notes/{note_id}",

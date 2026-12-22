@@ -42,6 +42,7 @@ pub struct SignupCompleteRequest {
     pub recovery_wrapped_dek_nonce: String,
     pub identity_pubkey: String,
     pub device_pubkey: String,
+    #[validate(length(min = 1, max = 200))]
     pub device_name: String,
 }
 
@@ -61,6 +62,7 @@ pub struct LoginRequest {
     #[validate(length(min = 1))]
     pub auth_key: String,
     pub device_pubkey: String,
+    #[validate(length(min = 1, max = 200))]
     pub device_name: String,
     pub device_id: Option<Uuid>,
 }

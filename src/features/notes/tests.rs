@@ -9,8 +9,8 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::core::error::AppError;
-use crate::core::sealed::{SealedBlob, SEALED_ALGORITHM_XCHACHA20_POLY1305};
-use crate::features::notes::dto::{NoteBatch, NoteEnvelope, MAX_NOTES_PER_BATCH};
+use crate::core::sealed::{SEALED_ALGORITHM_XCHACHA20_POLY1305, SealedBlob};
+use crate::features::notes::dto::{MAX_NOTES_PER_BATCH, NoteBatch, NoteEnvelope};
 
 fn sealed(ciphertext_len: usize, nonce: [u8; 24]) -> SealedBlob {
     SealedBlob {

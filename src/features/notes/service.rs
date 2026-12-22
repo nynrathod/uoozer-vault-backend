@@ -5,21 +5,19 @@
 //! optimistic concurrency is enforced through the client-visible `revision`.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-use crate::app_state::{AppState, SyncEvent};
+use crate::app_state::AppState;
 use crate::core::error::AppError;
+use crate::core::sealed::SealedBlob;
 use crate::features::audit;
-use crate::features::notes::dto::{
+use crate::features::sync::{SyncEvent, SyncHub};
+
+use super::dto::{
     MAX_NOTES_PER_USER, NoteBatch, NoteBatchResponse, NoteEnvelope, NotesListResponse,
 };
-
-pub struct NoteService {
-    db: PgPool,
-    sse: std::sync::Arc<dashmap::DashMap<Uuid, tokio::sync::broadcast::Sender<SyncEvent>>>,
-}
 
 /// A stored note row mapped back onto the wire envelope.
 #[derive(sqlx::FromRow)]
@@ -44,7 +42,7 @@ impl From<NoteRow> for NoteEnvelope {
     fn from(row: NoteRow) -> Self {
         Self {
             id: row.note_id,
-            sealed: crate::core::sealed::SealedBlob {
+            sealed: SealedBlob {
                 version: row.sealed_version as u8,
                 algorithm: row.sealed_algorithm,
                 ciphertext: row.ciphertext,
@@ -63,29 +61,37 @@ impl From<NoteRow> for NoteEnvelope {
     }
 }
 
+const NOTE_COLUMNS: &str = "note_id, folder_id, parent_note_id, sealed_version, sealed_algorithm, ciphertext, nonce, sort_order, starred, pinned, trashed, revision, created_at, updated_at";
+
+pub struct NoteService {
+    db: PgPool,
+    sync: SyncHub,
+}
+
 impl NoteService {
     pub fn new(state: &AppState) -> Self {
         Self {
             db: state.db.clone(),
-            sse: state.sse_channels.clone(),
+            sync: state.sync.clone(),
         }
     }
 
     fn broadcast(&self, user_id: Uuid, event_type: &str, resource_id: Uuid) {
-        if let Some(tx) = self.sse.get(&user_id) {
-            let _ = tx.send(SyncEvent {
-                seq: 0,
-                event_type: event_type.to_string(),
-                resource_type: "note".to_string(),
+        self.sync.publish(
+            user_id,
+            SyncEvent::new(
+                event_type,
+                "note",
                 resource_id,
-                payload: serde_json::json!({ "eventType": event_type }),
-            });
-        }
+                serde_json::json!({ "eventType": event_type }),
+            ),
+        );
     }
 
     /// Lists a user's notes. `since` restricts the result to envelopes
-    /// updated after the cursor for cheap delta syncs; `include_trashed`
-    /// controls whether trashed notes ride along.
+    /// updated after the cursor for cheap delta syncs. Note: when `since` is
+    /// set, trashed notes ride along even without `include_trashed` — delta
+    /// consumers need trashed transitions to mirror the server state.
     pub async fn list_notes(
         &self,
         user_id: Uuid,
@@ -97,15 +103,15 @@ impl NoteService {
         let limit = limit.clamp(1, 1000);
         let offset = offset.max(0);
 
-        let rows: Vec<NoteRow> = sqlx::query_as(
-            "SELECT note_id, folder_id, parent_note_id, sealed_version, sealed_algorithm, ciphertext, nonce, sort_order, starred, pinned, trashed, revision, created_at, updated_at
+        let rows: Vec<NoteRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {NOTE_COLUMNS}
              FROM notes
              WHERE user_id = $1
                AND ($2::timestamptz IS NULL OR updated_at > $2)
                AND ($3::boolean OR trashed = false OR $2::timestamptz IS NOT NULL)
              ORDER BY sort_order ASC, updated_at DESC
-             LIMIT $4 OFFSET $5",
-        )
+             LIMIT $4 OFFSET $5"
+        )))
         .bind(user_id)
         .bind(since)
         .bind(include_trashed)
@@ -121,10 +127,10 @@ impl NoteService {
     }
 
     pub async fn get_note(&self, user_id: Uuid, note_id: Uuid) -> Result<NoteEnvelope, AppError> {
-        let row: NoteRow = sqlx::query_as(
-            "SELECT note_id, folder_id, parent_note_id, sealed_version, sealed_algorithm, ciphertext, nonce, sort_order, starred, pinned, trashed, revision, created_at, updated_at
-             FROM notes WHERE user_id = $1 AND note_id = $2",
-        )
+        let row: NoteRow = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {NOTE_COLUMNS}
+             FROM notes WHERE user_id = $1 AND note_id = $2"
+        )))
         .bind(user_id)
         .bind(note_id)
         .fetch_optional(&self.db)
@@ -160,12 +166,14 @@ impl NoteService {
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
-        let current_revisions: std::collections::HashMap<Uuid, i64> =
-            current.into_iter().collect();
+        let current_revisions: std::collections::HashMap<Uuid, i64> = current.into_iter().collect();
 
         // Folder links must point at folders the same user owns.
-        let folder_ids: Vec<Uuid> =
-            batch.changed.iter().filter_map(|note| note.folder_id).collect();
+        let folder_ids: Vec<Uuid> = batch
+            .changed
+            .iter()
+            .filter_map(|note| note.folder_id)
+            .collect();
         if !folder_ids.is_empty() {
             let owned: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT folder_id FROM folders
@@ -175,7 +183,7 @@ impl NoteService {
             .bind(&folder_ids)
             .fetch_all(&mut *tx)
             .await?;
-            let owned_ids: std::collections::HashSet<Uuid> = owned.into_iter().collect();
+            let owned_ids: HashSet<Uuid> = owned.into_iter().collect();
             if folder_ids.iter().any(|id| !owned_ids.contains(id)) {
                 return Err(AppError::BadRequest(
                     "note references a folder that does not exist".into(),
@@ -293,8 +301,7 @@ impl NoteService {
 
         // Parent integrity for the links asserted by THIS batch: every
         // upserted parent reference must resolve to a surviving note owned
-        // by the same user. Detached children of deleted parents are left
-        // to the ON DELETE SET NULL semantics.
+        // by the same user.
         let orphans: Option<Uuid> = sqlx::query_scalar(
             "SELECT n.note_id FROM notes n
              WHERE n.user_id = $1
@@ -318,7 +325,32 @@ impl NoteService {
         }
 
         // Parent chains must stay acyclic: walk each changed note's
-        // ancestry and reject any cycle before it can be persisted.
+        // ancestry (all hops fetched in one query) and reject cycles and
+        // chains deeper than 256.
+        let parent_links: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            r#"
+            WITH RECURSIVE ancestors AS (
+                SELECT parent_note_id AS id FROM notes
+                WHERE user_id = $1 AND note_id = ANY($2) AND parent_note_id IS NOT NULL
+                UNION
+                SELECT n.parent_note_id FROM notes n
+                JOIN ancestors a ON n.note_id = a.id AND n.parent_note_id IS NOT NULL
+                WHERE n.user_id = $1
+            )
+            SELECT note_id, parent_note_id FROM notes
+            WHERE user_id = $1
+              AND (note_id = ANY($2) OR note_id IN (SELECT id FROM ancestors))
+            "#,
+        )
+        .bind(user_id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let parent_of: std::collections::HashMap<Uuid, Uuid> = parent_links
+            .into_iter()
+            .filter_map(|(id, parent)| parent.map(|p| (id, p)))
+            .collect();
+
         for note in batch.changed.iter().filter(|n| n.parent_note_id.is_some()) {
             let mut seen: HashSet<Uuid> = HashSet::from([note.id]);
             let mut cursor = note.parent_note_id;
@@ -334,14 +366,7 @@ impl NoteService {
                 if depth > 256 {
                     return Err(AppError::BadRequest("note parent chain is too deep".into()));
                 }
-                cursor = sqlx::query_scalar::<_, Option<Uuid>>(
-                    "SELECT parent_note_id FROM notes WHERE user_id = $1 AND note_id = $2",
-                )
-                .bind(user_id)
-                .bind(current)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
+                cursor = parent_of.get(&current).copied();
             }
         }
 
@@ -392,11 +417,13 @@ impl NoteService {
             return Err(AppError::NotFound);
         }
 
-        sqlx::query("UPDATE notes SET parent_note_id = NULL WHERE user_id = $1 AND parent_note_id = $2")
-            .bind(user_id)
-            .bind(note_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE notes SET parent_note_id = NULL WHERE user_id = $1 AND parent_note_id = $2",
+        )
+        .bind(user_id)
+        .bind(note_id)
+        .execute(&mut *tx)
+        .await?;
 
         audit::log(
             &mut *tx,
@@ -413,7 +440,7 @@ impl NoteService {
         Ok(())
     }
 
-    /// Number of stored notes for a user (used by quota checks and tests).
+    /// Number of stored notes for a user (quota checks and tests).
     pub async fn count_notes(&self, user_id: Uuid) -> Result<i64, AppError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notes WHERE user_id = $1")
             .bind(user_id)

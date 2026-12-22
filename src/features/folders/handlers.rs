@@ -11,7 +11,7 @@ use validator::Validate;
 
 use crate::app_state::AppState;
 use crate::core::error::AppError;
-use crate::core::middleware::AuthenticatedUser;
+use crate::core::http::AuthenticatedUser;
 
 use super::dto::*;
 use super::service::FolderService;

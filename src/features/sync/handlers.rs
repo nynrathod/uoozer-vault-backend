@@ -2,17 +2,18 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, Sse};
-use tokio_stream::StreamExt;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::stream::StreamExt;
 
 use crate::app_state::AppState;
-use crate::core::middleware::AuthenticatedUser;
+use crate::core::http::AuthenticatedUser;
 
+/// `GET /api/v1/sync/events` — per-user SSE stream of change events.
 pub async fn sync_stream(
     state: axum::extract::State<AppState>,
     user: AuthenticatedUser,
 ) -> impl IntoResponse {
-    let mut rx = state.sse_channel(user.user_id).subscribe();
+    let mut rx = state.sync.channel(user.user_id).subscribe();
 
     let stream = async_stream::stream! {
         loop {
@@ -48,7 +49,7 @@ pub async fn sync_stream(
         futures_util::stream::once(async { Ok::<_, Infallible>(init_event) }).chain(stream);
 
     Sse::new(stream).keep_alive(
-        axum::response::sse::KeepAlive::new()
+        KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
     )

@@ -1,10 +1,8 @@
-//! Notes feature: zero-knowledge note storage.
+//! Notes: zero-knowledge note storage.
 //!
-//! Layout follows the shared feature template — `dto` (wire format +
-//! validation), `service` (storage logic), `handlers` and `routes` (HTTP
-//! surface), `tests` (unit suite; the DB-backed API suite lives in
-//! `tests/notes_api.rs`). New encrypted workspaces (chat, tasks, ...) can
-//! copy this module and reuse `core::sealed` for their blob validation.
+//! A note on the wire is an envelope: client-encrypted content plus the
+//! small set of non-sensitive flags the server needs to list, order and
+//! trash notes without ever seeing their contents.
 
 pub mod dto;
 pub mod handlers;

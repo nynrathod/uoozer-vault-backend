@@ -1,4 +1,5 @@
-//! Cloudflare R2 (S3-compatible) object storage client.
+//! Raw Cloudflare R2 (S3-compatible) client. Only [`Storage`](super::Storage)
+//! should construct or call this.
 
 use std::time::Duration;
 
@@ -6,7 +7,6 @@ use aws_config::Region;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::config::Credentials;
 use aws_sdk_s3::presigning::PresigningConfig;
-use uuid::Uuid;
 
 use crate::config::R2Config;
 use crate::core::error::AppError;
@@ -18,7 +18,7 @@ pub struct R2Client {
 }
 
 impl R2Client {
-    pub async fn new(config: &R2Config) -> Result<Self, anyhow::Error> {
+    pub async fn new(config: &R2Config) -> Result<Self, AppError> {
         let creds = Credentials::new(
             &config.access_key_id,
             &config.secret_access_key,
@@ -27,56 +27,48 @@ impl R2Client {
             "r2-static-creds",
         );
 
-        let config_builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .credentials_provider(creds)
-            .region(Region::new("auto"));
+        // `full_endpoint` resolves an explicit endpoint (MinIO, R2 via
+        // custom domain) or derives the account's R2 endpoint from the
+        // account id. Without it the AWS SDK would target real AWS S3.
+        let endpoint = config.full_endpoint();
+        if endpoint.is_empty() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "R2 endpoint not configured — set R2_ENDPOINT or R2_ACCOUNT_ID"
+            )));
+        }
 
-        let aws_config = if !config.endpoint.is_empty() {
-            config_builder.endpoint_url(&config.endpoint).load().await
-        } else {
-            config_builder.load().await
-        };
+        let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .credentials_provider(creds)
+            .region(Region::new("auto"))
+            .endpoint_url(&endpoint)
+            .load()
+            .await;
 
         let s3_config = aws_sdk_s3::Config::from(&aws_config)
             .to_builder()
             .force_path_style(true)
             .build();
 
-        let client = S3Client::from_conf(s3_config);
-
         Ok(Self {
-            client,
+            client: S3Client::from_conf(s3_config),
             bucket: config.bucket.clone(),
             presign_ttl: Duration::from_secs(config.presign_ttl_seconds),
         })
     }
 
-    /// R2 key layout: `{user_id}/{file_id}/{version_id}/{segment_index}/{chunk_index}`
-    /// Flat, never encodes filename or folder name.
-    pub fn chunk_key(
-        user_id: Uuid,
-        file_id: Uuid,
-        version_id: Uuid,
-        segment_index: i32,
-        chunk_index: i32,
-    ) -> String {
-        format!(
-            "{}/{}/{}/{}/{}",
-            user_id, file_id, version_id, segment_index, chunk_index
-        )
+    fn presign_config(&self) -> Result<PresigningConfig, AppError> {
+        PresigningConfig::expires_in(self.presign_ttl).map_err(|e| {
+            tracing::error!(error = ?e, "failed to create presign config");
+            AppError::Internal(anyhow::anyhow!("storage configuration error"))
+        })
     }
 
     pub async fn presign_put(&self, key: &str) -> Result<String, AppError> {
-        let presign_config = PresigningConfig::expires_in(self.presign_ttl).map_err(|e| {
-            tracing::error!(error = ?e, "failed to create presign config");
-            AppError::Internal(anyhow::anyhow!("storage configuration error"))
-        })?;
-
         self.client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
-            .presigned(presign_config)
+            .presigned(self.presign_config()?)
             .await
             .map(|p| p.uri().to_string())
             .map_err(|e| {
@@ -86,16 +78,11 @@ impl R2Client {
     }
 
     pub async fn presign_get(&self, key: &str) -> Result<String, AppError> {
-        let presign_config = PresigningConfig::expires_in(self.presign_ttl).map_err(|e| {
-            tracing::error!(error = ?e, "failed to create presign config");
-            AppError::Internal(anyhow::anyhow!("storage configuration error"))
-        })?;
-
         self.client
             .get_object()
             .bucket(&self.bucket)
             .key(key)
-            .presigned(presign_config)
+            .presigned(self.presign_config()?)
             .await
             .map(|p| p.uri().to_string())
             .map_err(|e| {
@@ -104,7 +91,7 @@ impl R2Client {
             })
     }
 
-    /// HEAD object — returns ETag if object exists, None if not found.
+    /// HEAD object — returns ETag if the object exists, None if not found.
     pub async fn head_object(&self, key: &str) -> Result<Option<String>, AppError> {
         let resp = self
             .client
@@ -221,31 +208,6 @@ impl R2Client {
             .map_err(|e| {
                 tracing::error!(error = ?e, key, "R2 PUT failed");
                 AppError::ServiceUnavailable("storage upload failed".to_string())
-            })
-    }
-
-    pub async fn presign_get_with_filename(
-        &self,
-        key: &str,
-        filename: &str,
-    ) -> Result<String, AppError> {
-        let presign_config = PresigningConfig::expires_in(self.presign_ttl)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("storage configuration error")))?;
-
-        let safe_filename = filename.replace('"', "").replace('\n', "");
-        let content_disposition = format!("attachment; filename=\"{}\"", safe_filename);
-
-        self.client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .response_content_disposition(content_disposition)
-            .presigned(presign_config)
-            .await
-            .map(|p| p.uri().to_string())
-            .map_err(|e| {
-                tracing::error!(error = ?e, key, "failed to presign GET");
-                AppError::ServiceUnavailable("failed to generate download URL".to_string())
             })
     }
 }

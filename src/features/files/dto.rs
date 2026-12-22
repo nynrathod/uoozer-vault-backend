@@ -1,25 +1,43 @@
+//! Files wire format.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-pub use crate::core::storage::dto::{ChunkUploadUrl, DownloadChunkInfo};
+/// Presigned PUT URL for a single chunk upload.
+#[derive(Debug, Serialize, Clone)]
+pub struct ChunkUploadUrl {
+    pub chunk_index: i32,
+    pub segment_index: i32,
+    pub presigned_url: String,
+    pub r2_key: String,
+    pub already_uploaded: bool,
+}
 
-// ── Create file (initiate upload) ─────────────────────────────
+/// Presigned GET URL for a single chunk download.
+#[derive(Debug, Serialize)]
+pub struct DownloadChunkInfo {
+    pub chunk_index: i32,
+    pub segment_index: i32,
+    pub chunk_size: i64,
+    pub presigned_url: String,
+}
+
+// ── Create file / version (initiate upload) ───────────────────
 
 #[derive(Debug, Deserialize, Serialize, Validate)]
 pub struct CreateFileRequest {
     /// None = root level. Some(id) = inside folder.
     pub folder_id: Option<Uuid>,
 
-    /// Encrypted file metadata (filename, mime type, etc.) — XChaCha20-Poly1305 ciphertext.
+    /// Encrypted file metadata (filename, mime type, ...) — XChaCha20-Poly1305 ciphertext.
     pub encrypted_metadata: String,
     /// 24-byte nonce for metadata encryption.
     pub metadata_nonce: String,
 
     /// Plaintext BLAKE3 hash of the entire file (client-computed).
-    /// Used for same-user dedup: if a file with the same hash exists,
-    /// the server returns the existing file_id and skips upload.
+    /// Used for same-user dedup: a matching active file short-circuits the upload.
     pub plaintext_blake3: String, // base64, 32 bytes
 
     pub total_size: i64,
@@ -34,52 +52,6 @@ pub struct CreateFileRequest {
 
     pub wrapped_file_key: String,
     pub wrapped_file_key_nonce: String,
-}
-
-// ── Share management ──────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-pub struct CreateShareRequest {
-    pub item_type: String,
-    pub encrypted_payload: String,
-    pub encrypted_nonce: String,
-    pub encryption_header: Option<String>,
-    pub item_id: Uuid,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub access_type: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CreateShareResponse {
-    pub share_id: Uuid,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GetShareResponse {
-    pub share_id: Uuid,
-    pub item_type: String,
-    pub encrypted_payload: String,
-    pub encrypted_nonce: String,
-    pub encryption_header: Option<String>,
-    pub chunks: Option<Vec<DownloadChunkInfo>>,
-    pub total_size: Option<i64>,
-    pub access_type: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ShareListItem {
-    pub share_id: Uuid,
-    pub item_id: Uuid,
-    pub item_type: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub access_type: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ListSharesResponse {
-    pub shares: Vec<ShareListItem>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -109,7 +81,7 @@ pub struct FileResponse {
     pub total_size: i64,
     pub current_version_id: Option<Uuid>,
     pub is_uploading: bool,
-    pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub wrapped_file_key: Option<String>,
@@ -121,28 +93,35 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for FileResponse {
     fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
         use sqlx::Row;
 
-        let encrypted_metadata: Vec<u8> = row.try_get("encrypted_metadata")?;
-        let metadata_nonce: Vec<u8> = row.try_get("metadata_nonce")?;
-
-        let wrapped_file_key: Option<Vec<u8>> = row.try_get("wrapped_file_key").ok();
-        let wrapped_file_key_nonce: Option<Vec<u8>> = row.try_get("wrapped_file_key_nonce").ok();
-        let encryption_header: Option<Vec<u8>> = row.try_get("encryption_header").ok();
+        let opt_b64 = |name: &str| -> Result<Option<String>, sqlx::Error> {
+            match row.try_get::<Option<Vec<u8>>, _>(name) {
+                Ok(Some(bytes)) => Ok(Some(crate::core::sealed::encode_base64(&bytes))),
+                Ok(None) => Ok(None),
+                // A missing column means the query intentionally omitted
+                // key material; report it as absent rather than failing.
+                Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
 
         Ok(Self {
             file_id: row.try_get("file_id")?,
             folder_id: row.try_get("folder_id")?,
-            encrypted_metadata: crate::core::crypto::encode_b64(&encrypted_metadata),
-            metadata_nonce: crate::core::crypto::encode_b64(&metadata_nonce),
+            encrypted_metadata: crate::core::sealed::encode_base64(
+                &row.try_get::<Vec<u8>, _>("encrypted_metadata")?,
+            ),
+            metadata_nonce: crate::core::sealed::encode_base64(
+                &row.try_get::<Vec<u8>, _>("metadata_nonce")?,
+            ),
             total_size: row.try_get("total_size")?,
             current_version_id: row.try_get("current_version_id")?,
             is_uploading: row.try_get("is_uploading")?,
             deleted_at: row.try_get("deleted_at")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
-            wrapped_file_key: wrapped_file_key.map(|k| crate::core::crypto::encode_b64(&k)),
-            wrapped_file_key_nonce: wrapped_file_key_nonce
-                .map(|k| crate::core::crypto::encode_b64(&k)),
-            encryption_header: encryption_header.map(|h| crate::core::crypto::encode_b64(&h)),
+            wrapped_file_key: opt_b64("wrapped_file_key")?,
+            wrapped_file_key_nonce: opt_b64("wrapped_file_key_nonce")?,
+            encryption_header: opt_b64("encryption_header")?,
         })
     }
 }
@@ -153,18 +132,58 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for FileResponse {
 pub struct UpdateFileRequest {
     pub encrypted_metadata: Option<String>,
     pub metadata_nonce: Option<String>,
-    pub folder_id: Option<Option<Uuid>>, // None = don't change, Some(None) = move to root
+    /// None = don't change, Some(None) = move to root.
+    pub folder_id: Option<Option<Uuid>>,
 }
 
-// ── Complete upload ───────────────────────────────────────────
+#[derive(Debug, Deserialize)]
+pub struct MoveFileRequest {
+    pub folder_id: Option<Uuid>,
+}
+
+// ── Complete / verify uploads ─────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct CompleteUploadRequest {
     pub version_id: Uuid,
-    pub r2_etags: std::collections::HashMap<i32, String>, // chunk_index -> etag
+    /// chunk_index -> R2 ETag reported by the client's PUT.
+    pub r2_etags: std::collections::HashMap<i32, String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyChunkRequest {
+    pub version_id: Uuid,
+    pub chunk_index: i32,
+    pub r2_etag: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChunkStatusResponse {
+    pub chunk_id: Uuid,
+    pub version_id: Uuid,
+    pub chunk_index: i32,
+    pub segment_index: i32,
+    pub uploaded: bool,
+    pub r2_etag: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumeInfoResponse {
+    pub version_id: Uuid,
+    pub total_chunks: i32,
+    pub uploaded_chunks: Vec<i32>,
+    pub missing_chunks: Vec<i32>,
+    /// Fresh presigned PUT URLs for missing chunks.
+    /// `None` if R2 is not configured (dev/test mode).
+    pub upload_urls: Option<Vec<ChunkUploadUrl>>,
 }
 
 // ── Download ──────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub version_id: Option<Uuid>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct DownloadManifestResponse {
@@ -208,7 +227,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for FileVersionResponse {
     }
 }
 
-// ── List with pagination ──────────────────────────────────────
+// ── Bulk operations ──────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
 pub struct ListFilesResponse {
@@ -218,8 +237,8 @@ pub struct ListFilesResponse {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct BulkDeleteRequest {
-    pub file_ids: Vec<uuid::Uuid>,
-    pub folder_ids: Vec<uuid::Uuid>,
+    pub file_ids: Vec<Uuid>,
+    pub folder_ids: Vec<Uuid>,
     #[serde(default)]
     pub permanent: bool,
 }
@@ -267,9 +286,4 @@ pub struct BulkCompleteUploadRequest {
 pub struct BulkCompleteUploadResponse {
     pub completed: Vec<Uuid>,
     pub failed: Vec<Uuid>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MoveFileRequest {
-    pub folder_id: Option<Uuid>,
 }

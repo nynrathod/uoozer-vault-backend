@@ -7,8 +7,7 @@ use validator::Validate;
 
 use crate::app_state::AppState;
 use crate::core::error::AppError;
-use crate::core::extractors::{extract_client_ip, extract_user_agent};
-use crate::core::middleware::AuthenticatedUser;
+use crate::core::http::{AuthenticatedUser, extract_client_ip, extract_user_agent};
 use crate::features::auth::dto::KeyBundleResponse;
 
 use super::dto::{
@@ -41,6 +40,7 @@ pub async fn signup_complete(
     State(state): State<AppState>,
     Json(req): Json<SignupCompleteRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    req.validate()?;
     let svc = AuthService::new(&state);
     let resp = svc.signup_complete(req).await?;
     Ok((
@@ -49,6 +49,8 @@ pub async fn signup_complete(
     ))
 }
 
+/// Login reads the raw request so the client IP and user agent can be
+/// recorded with the session; the JSON is parsed from the buffered body.
 pub async fn login(
     State(state): State<AppState>,
     raw_req: axum::extract::Request,
@@ -61,6 +63,7 @@ pub async fn login(
         .map_err(|_| AppError::BadRequest("failed to read body".to_string()))?;
     let req: LoginRequest = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON: {}", e)))?;
+    req.validate()?;
 
     let svc = AuthService::new(&state);
     let resp = svc.login(req, ip, ua).await?;
@@ -131,16 +134,20 @@ pub async fn get_me(
     let svc = AuthService::new(&state);
     let mut profile = svc.get_user_profile(user.user_id).await?;
 
-    // Avatar is stored as an R2 key ("avatars/{uuid}") — mint a fresh
+    // The profile stores the R2 key ("avatars/{uuid}"); mint a fresh
     // presigned URL on every read so it never expires while in use.
-    if let Some(key) = profile.avatar_url.clone() {
-        if !key.starts_with("http") && state.storage.is_configured() {
-            profile.avatar_url = Some(state.storage.presign_get(&key).await?);
-        }
+    if let Some(key) = profile.avatar_url.clone()
+        && !key.starts_with("http")
+        && state.storage.is_configured()
+    {
+        profile.avatar_url = Some(state.storage.presign_get(&key).await?);
     }
 
     Ok(Json(profile))
 }
+
+const ALLOWED_AVATAR_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
 pub async fn upload_avatar(
     State(state): State<AppState>,
@@ -157,8 +164,7 @@ pub async fn upload_avatar(
         }
 
         let content_type = field.content_type().unwrap_or("").to_string();
-        if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&content_type.as_str())
-        {
+        if !ALLOWED_AVATAR_TYPES.contains(&content_type.as_str()) {
             return Err(AppError::Validation(
                 "avatar must be a PNG/JPEG/WebP/GIF".into(),
             ));
@@ -169,24 +175,15 @@ pub async fn upload_avatar(
             .await
             .map_err(|e| AppError::BadRequest(format!("read failed: {e}")))?;
 
-        if data.len() > 2 * 1024 * 1024 {
+        if data.len() > MAX_AVATAR_BYTES {
             return Err(AppError::Validation("avatar must be under 2 MB".into()));
         }
 
-        if let Some(r2) = &state.r2 {
-            let key = format!("avatars/{}", user.user_id);
-
-            r2.upload_object(&key, data.to_vec()).await?;
-            let svc = AuthService::new(&state);
-            svc.update_avatar_url(user.user_id, key.clone()).await?;
-
-            let url = r2.presign_get(&key).await?;
-            return Ok(Json(serde_json::json!({ "avatar_url": url })));
-        } else {
-            return Err(AppError::ServiceUnavailable(
-                "Storage not configured".into(),
-            ));
-        }
+        let svc = AuthService::new(&state);
+        let url = svc
+            .put_avatar(&state.storage, user.user_id, data.to_vec())
+            .await?;
+        return Ok(Json(serde_json::json!({ "avatar_url": url })));
     }
     Err(AppError::BadRequest("no 'file' field uploaded".into()))
 }
@@ -196,13 +193,6 @@ pub async fn delete_avatar(
     user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
     let svc = AuthService::new(&state);
-
-    if let Some(r2) = &state.r2 {
-        svc.delete_avatar(user.user_id, r2).await?;
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(AppError::ServiceUnavailable(
-            "Storage not configured".into(),
-        ))
-    }
+    svc.delete_avatar(&state.storage, user.user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -84,7 +84,6 @@ pub fn update_folder_req() -> Value {
 }
 
 pub fn create_folder_with_name(parent: Option<Uuid>, name: &str) -> Value {
-    let name_bytes = name.as_bytes();
     let metadata = format!("{{\"name\":\"{}\"}}", name);
     json!({
         "encrypted_metadata": B64.encode(metadata.as_bytes()),
@@ -110,7 +109,7 @@ pub fn create_file_req(folder_id: Option<Uuid>) -> Value {
             "chunk_size": 1024 + 17,
             "chunk_blake3": random_b64(32),
         }],
-				"wrapped_file_key": random_b64(32),
+                "wrapped_file_key": random_b64(32),
         "wrapped_file_key_nonce": random_b64(24)
     })
 }

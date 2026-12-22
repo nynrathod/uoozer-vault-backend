@@ -1,15 +1,13 @@
+//! Uoozer Vault backend: a zero-knowledge file and note vault.
+//!
+//! The server stores only client-encrypted blobs plus the non-sensitive
+//! metadata needed to broker them (hashes for dedup, nonces for reuse
+//! prevention, layout flags for listing). No plaintext, no keys.
+
 pub mod app_state;
 pub mod config;
 pub mod core;
 pub mod features;
-
-// Compatibility re-export: the storage engine moved from the crate root to
-// core/ (`src/core/storage`), but the file-storage integration tests in
-// `tests/` (and any external code) keep importing the stable public path
-// `uoozer_vault_backend::storage::…`. Both paths resolve to the same module.
-// The `crate::` prefix is required: bare `core::storage` clashes with Rust's
-// built-in `core` crate.
-pub use crate::core::storage;
 
 use std::net::SocketAddr;
 
@@ -21,12 +19,22 @@ use tower_http::{
 };
 
 pub async fn run(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
-    let cleanup_db = state.db.clone();
-    let cleanup_storage = state.storage.clone();
+    // Background maintenance: orphaned uploads, queued object deletions,
+    // expired signups and expired trash. One worker, config-driven cadence.
+    let cleanup_state = state.clone();
+    let cleanup = state.config.cleanup;
     tokio::spawn(async move {
-        let service =
-            crate::features::files::cleanup::CleanupService::new(cleanup_db, cleanup_storage);
-        service.run_periodic_cleanup(60, 24).await;
+        let service = features::files::cleanup::CleanupService::new(
+            cleanup_state.db.clone(),
+            cleanup_state.storage.clone(),
+        );
+        service
+            .run_periodic(
+                cleanup.interval_minutes,
+                cleanup.orphan_retention_hours,
+                cleanup.trash_retention_days,
+            )
+            .await;
     });
 
     let app = build_router(state);
@@ -46,11 +54,12 @@ pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .nest(
             "/api/v1",
-            features::auth::routes::public_router().merge(features::files::routes::public_router()),
+            features::auth::routes::public_router()
+                .merge(features::shares::routes::public_router()),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            core::middleware::rate_limit_auth,
+            core::http::rate_limit_auth,
         ));
 
     let protected_routes = Router::new()
@@ -60,13 +69,13 @@ pub fn build_router(state: AppState) -> Router {
                 .merge(features::devices::routes::router())
                 .merge(features::folders::routes::router())
                 .merge(features::files::routes::router())
+                .merge(features::shares::routes::protected_router())
                 .merge(features::notes::routes::router())
-                .merge(features::chunks::routes::router())
                 .merge(features::sync::routes::router()),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            core::middleware::require_auth,
+            core::http::require_auth,
         ));
 
     Router::new()
@@ -75,14 +84,14 @@ pub fn build_router(state: AppState) -> Router {
         .merge(protected_routes)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            core::middleware::add_security_headers,
+            core::http::add_security_headers,
         ))
         .layer(SetSensitiveHeadersLayer::new([
             http::header::AUTHORIZATION,
             http::header::COOKIE,
         ]))
         .layer(CompressionLayer::new())
-        .layer(axum::middleware::from_fn(core::middleware::api_logger))
+        .layer(axum::middleware::from_fn(core::http::api_logger))
         .layer(CatchPanicLayer::custom(core::error::handle_panic))
         .layer(cors)
         .with_state(state)

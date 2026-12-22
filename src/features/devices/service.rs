@@ -2,11 +2,33 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::core::crypto;
 use crate::core::error::AppError;
+use crate::core::sealed as zk;
 use crate::features::audit;
 
-use super::dto::*;
+use super::dto::{DeviceResponse, SessionResponse};
+
+#[derive(sqlx::FromRow)]
+struct DeviceRow {
+    device_id: Uuid,
+    device_name: String,
+    device_pubkey: Vec<u8>,
+    created_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SessionRow {
+    session_id: Uuid,
+    device_id: Uuid,
+    device_name: String,
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    ip_address: Option<std::net::IpAddr>,
+    user_agent: Option<String>,
+    revoked_at: Option<DateTime<Utc>>,
+}
 
 pub struct DeviceService {
     db: PgPool,
@@ -22,20 +44,11 @@ impl DeviceService {
         user_id: Uuid,
         current_device_id: Uuid,
     ) -> Result<Vec<DeviceResponse>, AppError> {
-        let rows: Vec<(
-            Uuid,
-            String,
-            Vec<u8>,
-            DateTime<Utc>,
-            DateTime<Utc>,
-            Option<DateTime<Utc>>,
-        )> = sqlx::query_as(
-            r#"
-                SELECT device_id, device_name, device_pubkey, created_at, last_seen_at, revoked_at
-                FROM devices
-                WHERE user_id = $1
-                ORDER BY created_at DESC
-                "#,
+        let rows: Vec<DeviceRow> = sqlx::query_as(
+            "SELECT device_id, device_name, device_pubkey, created_at, last_seen_at, revoked_at
+             FROM devices
+             WHERE user_id = $1
+             ORDER BY created_at DESC",
         )
         .bind(user_id)
         .fetch_all(&self.db)
@@ -43,17 +56,15 @@ impl DeviceService {
 
         Ok(rows
             .into_iter()
-            .map(
-                |(id, name, pubkey, created, last_seen, revoked)| DeviceResponse {
-                    device_id: id,
-                    device_name: name,
-                    device_pubkey: crypto::encode_b64(&pubkey),
-                    created_at: created,
-                    last_seen_at: last_seen,
-                    is_revoked: revoked.is_some(),
-                    is_current: id == current_device_id,
-                },
-            )
+            .map(|row| DeviceResponse {
+                device_id: row.device_id,
+                device_name: row.device_name,
+                device_pubkey: zk::encode_base64(&row.device_pubkey),
+                created_at: row.created_at,
+                last_seen_at: row.last_seen_at,
+                is_revoked: row.revoked_at.is_some(),
+                is_current: row.device_id == current_device_id,
+            })
             .collect())
     }
 
@@ -62,24 +73,13 @@ impl DeviceService {
         user_id: Uuid,
         current_session_id: Uuid,
     ) -> Result<Vec<SessionResponse>, AppError> {
-        let rows: Vec<(
-            Uuid,
-            Uuid,
-            String,
-            DateTime<Utc>,
-            DateTime<Utc>,
-            Option<std::net::IpAddr>,
-            Option<String>,
-            Option<DateTime<Utc>>,
-        )> = sqlx::query_as(
-            r#"
-            SELECT s.session_id, s.device_id, d.device_name,
-                   s.issued_at, s.expires_at, s.ip_address, s.user_agent, s.revoked_at
-            FROM sessions s
-            JOIN devices d ON d.device_id = s.device_id
-            WHERE s.user_id = $1
-            ORDER BY s.issued_at DESC
-            "#,
+        let rows: Vec<SessionRow> = sqlx::query_as(
+            "SELECT s.session_id, s.device_id, d.device_name,
+                    s.issued_at, s.expires_at, s.ip_address, s.user_agent, s.revoked_at
+             FROM sessions s
+             JOIN devices d ON d.device_id = s.device_id
+             WHERE s.user_id = $1
+             ORDER BY s.issued_at DESC",
         )
         .bind(user_id)
         .fetch_all(&self.db)
@@ -87,22 +87,22 @@ impl DeviceService {
 
         Ok(rows
             .into_iter()
-            .map(
-                |(sid, did, dname, issued, expires, ip, ua, revoked)| SessionResponse {
-                    session_id: sid,
-                    device_id: did,
-                    device_name: dname,
-                    issued_at: issued,
-                    expires_at: expires,
-                    ip_address: ip.map(|i| i.to_string()),
-                    user_agent: ua,
-                    is_current: sid == current_session_id,
-                    is_revoked: revoked.is_some(),
-                },
-            )
+            .map(|row| SessionResponse {
+                session_id: row.session_id,
+                device_id: row.device_id,
+                device_name: row.device_name,
+                issued_at: row.issued_at,
+                expires_at: row.expires_at,
+                ip_address: row.ip_address.map(|i| i.to_string()),
+                user_agent: row.user_agent,
+                is_current: row.session_id == current_session_id,
+                is_revoked: row.revoked_at.is_some(),
+            })
             .collect())
     }
 
+    /// Revokes a device and every session bound to it. The current device is
+    /// refused — that is what logout-with-revoke is for.
     pub async fn revoke_device(
         &self,
         user_id: Uuid,
@@ -118,11 +118,9 @@ impl DeviceService {
         let mut tx = self.db.begin().await?;
 
         let affected = sqlx::query(
-            r#"
-            UPDATE devices
-            SET revoked_at = now()
-            WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL
-            "#,
+            "UPDATE devices
+             SET revoked_at = now()
+             WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(device_id)
         .bind(user_id)
@@ -134,13 +132,10 @@ impl DeviceService {
             return Err(AppError::NotFound);
         }
 
-        // Revoke all sessions for this device.
         sqlx::query(
-            r#"
-            UPDATE sessions
-            SET revoked_at = now(), revoked_reason = 'device_revoked'
-            WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL
-            "#,
+            "UPDATE sessions
+             SET revoked_at = now(), revoked_reason = 'device_revoked'
+             WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(device_id)
         .bind(user_id)
@@ -170,7 +165,7 @@ impl DeviceService {
 
         let affected = sqlx::query(
             "UPDATE devices SET device_name = $1, last_seen_at = now()
-         WHERE device_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+             WHERE device_id = $2 AND user_id = $3 AND revoked_at IS NULL",
         )
         .bind(new_name)
         .bind(device_id)
@@ -191,7 +186,7 @@ impl DeviceService {
             return Err(match exists {
                 None => AppError::NotFound,
                 Some((Some(_),)) => AppError::DeviceRevoked,
-                _ => {
+                Some((None,)) => {
                     AppError::Internal(anyhow::anyhow!("update affected 0 rows but device exists"))
                 }
             });

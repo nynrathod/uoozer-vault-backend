@@ -43,13 +43,19 @@ impl NoteEnvelope {
         validate_sealed_blob(&self.sealed)?;
 
         if self.parent_note_id == Some(self.id) {
-            return Err(AppError::BadRequest("a note cannot be its own parent".into()));
+            return Err(AppError::BadRequest(
+                "a note cannot be its own parent".into(),
+            ));
         }
         if !self.order.is_finite() {
-            return Err(AppError::BadRequest("note order must be a finite number".into()));
+            return Err(AppError::BadRequest(
+                "note order must be a finite number".into(),
+            ));
         }
         if self.revision < 1 {
-            return Err(AppError::BadRequest("note revision must be at least 1".into()));
+            return Err(AppError::BadRequest(
+                "note revision must be at least 1".into(),
+            ));
         }
         if self.updated_at < self.created_at {
             return Err(AppError::BadRequest(

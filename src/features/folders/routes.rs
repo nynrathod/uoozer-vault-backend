@@ -4,7 +4,7 @@ use axum::{
 };
 
 use super::handlers;
-use crate::{app_state::AppState, features::files::handlers::create_share};
+use crate::app_state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -27,7 +27,8 @@ pub fn router() -> Router<AppState> {
             "/folders/{folder_id}/restore",
             axum::routing::post(handlers::restore_folder),
         )
-        .route("/folders/{folder_id}/shares", post(create_share))
+        // Shares are owned by the shares feature; its router also mounts
+        // POST /folders/{folder_id}/shares for API compatibility.
         .route(
             "/folders/{folder_id}/tree",
             get(handlers::get_folder_file_tree),

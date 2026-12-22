@@ -1,4 +1,7 @@
-use axum::{Router, routing::get, routing::post};
+use axum::{
+    Router,
+    routing::{get, patch, post},
+};
 
 use super::handlers;
 use crate::app_state::AppState;
@@ -16,10 +19,7 @@ pub fn protected_router() -> Router<AppState> {
     Router::new()
         .route("/auth/logout", post(handlers::logout))
         .route("/auth/password", post(handlers::change_password))
-        .route(
-            "/auth/profile",
-            axum::routing::patch(handlers::update_profile),
-        )
+        .route("/auth/profile", patch(handlers::update_profile))
         .route("/auth/avatar", post(handlers::upload_avatar))
         .route(
             "/auth/avatar",

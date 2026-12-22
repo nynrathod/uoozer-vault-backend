@@ -32,6 +32,7 @@ impl Drop for TestGuard {
     }
 }
 
+#[allow(dead_code)]
 pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
     dotenvy::from_filename(".env.test").ok();
 
@@ -62,7 +63,7 @@ pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
         .expect("Failed to acquire advisory lock");
 
     sqlx::query(
-        "TRUNCATE TABLE audit_logs, file_chunks, file_versions, files, folders, sessions, devices, users CASCADE"
+        "TRUNCATE TABLE audit_logs, file_chunks, file_versions, files, folders, notes, item_shares, pending_signups, pending_storage_deletions, sessions, devices, users CASCADE"
     )
     .execute(&pool)
     .await
@@ -89,7 +90,12 @@ pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
     }
 
     let settings = Arc::new(settings);
-    let state = AppState::new(settings, pool.clone())
+    // Tests sign tokens with an ephemeral dev key (JWT_PRIVATE_KEY_PEM=dev
+    // above); no key file is written.
+    let jwt_keys = Arc::new(
+        uoozer_vault_backend::core::crypto::JwtKeyPair::generate_dev_keypair(&settings.jwt.issuer),
+    );
+    let state = AppState::new(settings, pool.clone(), jwt_keys)
         .await
         .expect("Failed to create AppState");
 
@@ -113,6 +119,7 @@ pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
     )
 }
 
+#[allow(dead_code)]
 pub async fn signup_full(server: &TestServer, email: &str) -> (String, String, String, String) {
     use serde_json::json;
 

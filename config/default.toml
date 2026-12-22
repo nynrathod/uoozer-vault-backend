@@ -24,7 +24,7 @@ output_len = 32
 cost = 12
 
 [cors]
-# Leave empty here; actual origins should come from .env
+# Leave empty here; actual origins come from CORS_ALLOWED_ORIGINS.
 allowed_origins = []
 
 [rate_limit]
@@ -34,6 +34,11 @@ api_per_minute = 600
 [r2]
 presign_ttl_seconds = 3600
 
-[storage]
-user_quota_bytes = 10737418240     # 10 GiB per user
-max_file_size_bytes = 536870912000 # 500 GiB per file
+# Storage quotas (10 GiB per user, 500 GiB per file) and their defaults
+# live in src/config.rs as the single source of truth; override with
+# UOOZER_STORAGE__USER_QUOTA_BYTES / UOOZER_STORAGE__MAX_FILE_SIZE_BYTES.
+
+[cleanup]
+interval_minutes = 60       # background worker cadence
+orphan_retention_hours = 24 # unfinished uploads kept before cleanup
+trash_retention_days = 30   # trash purged permanently after this many days

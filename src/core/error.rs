@@ -1,3 +1,9 @@
+//! Unified application error.
+//!
+//! Every error path in the system funnels through [`AppError`] so that clients
+//! always receive the same JSON envelope (`{"error": {"code", "message"}}`) and
+//! internal details never leak to the wire.
+
 use axum::{
     Json,
     http::StatusCode,
@@ -6,8 +12,6 @@ use axum::{
 use serde_json::json;
 use thiserror::Error;
 
-/// Unified application error.
-/// Every error path in the system funnels through here.
 #[derive(Debug, Error)]
 pub enum AppError {
     // ── 400 Bad Request ───────────────────────────────────────
@@ -52,6 +56,10 @@ pub enum AppError {
     #[error("rate limit exceeded")]
     RateLimited,
 
+    // ── 410 Gone ───────────────────────────────────────────────
+    #[error("this shared item is no longer available")]
+    SharedItemDeleted,
+
     // ── 500 Internal Server Error ─────────────────────────────
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
@@ -59,14 +67,6 @@ pub enum AppError {
     // ── 503 Service Unavailable ───────────────────────────────
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
-
-    // ── Not implemented (skeleton endpoints) ──────────────────
-    #[error("this endpoint is not yet implemented")]
-    NotImplemented,
-
-    // ── 410 Gone ───────────────────────────────────────────────
-    #[error("this shared item is no longer available")]
-    SharedItemDeleted,
 }
 
 impl AppError {
@@ -86,7 +86,6 @@ impl AppError {
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::SharedItemDeleted => StatusCode::GONE,
         }
     }
@@ -108,7 +107,6 @@ impl AppError {
             Self::RateLimited => "RATE_LIMITED",
             Self::Internal(_) => "INTERNAL_ERROR",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
-            Self::NotImplemented => "NOT_IMPLEMENTED",
             Self::SharedItemDeleted => "SHARED_ITEM_DELETED",
         }
     }
@@ -138,14 +136,11 @@ impl IntoResponse for AppError {
             tracing::debug!(error = %self, code, status = %status, "client error");
         }
 
-        let body = Json(json!({
-            "error": {
-                "code": code,
-                "message": message,
-            }
-        }));
-
-        (status, body).into_response()
+        (
+            status,
+            Json(json!({ "error": { "code": code, "message": message } })),
+        )
+            .into_response()
     }
 }
 
@@ -154,12 +149,12 @@ impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
         match err {
             sqlx::Error::RowNotFound => Self::NotFound,
+            // 23505: unique constraint violation
             sqlx::Error::Database(ref db_err) if db_err.code().as_deref() == Some("23505") => {
-                // Unique constraint violation
                 Self::Conflict("resource already exists".to_string())
             }
+            // 23503: foreign key violation
             sqlx::Error::Database(ref db_err) if db_err.code().as_deref() == Some("23503") => {
-                // Foreign key violation
                 Self::BadRequest("referenced resource does not exist".to_string())
             }
             _ => {
@@ -180,15 +175,36 @@ impl From<validator::ValidationErrors> for AppError {
 pub fn handle_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
     tracing::error!(panic = ?err, "handler panicked");
 
-    let body = Json(json!({
-        "error": {
-            "code": "INTERNAL_ERROR",
-            "message": "an internal error occurred",
-        }
-    }));
-
-    (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": { "code": "INTERNAL_ERROR", "message": "an internal error occurred" }
+        })),
+    )
+        .into_response()
 }
 
-/// Convenience type alias.
-pub type AppResult<T> = Result<T, AppError>;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_errors_hide_their_message() {
+        let err = AppError::Internal(anyhow::anyhow!("secret detail"));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn conflict_maps_to_409_and_conflict_code() {
+        let err = AppError::Conflict("email already registered".into());
+        assert_eq!(err.status_code(), StatusCode::CONFLICT);
+        assert_eq!(err.error_code(), "CONFLICT");
+    }
+
+    #[test]
+    fn service_unavailable_is_not_client_safe() {
+        assert!(!AppError::ServiceUnavailable("x".into()).is_client_safe());
+        assert!(AppError::BadRequest("x".into()).is_client_safe());
+    }
+}

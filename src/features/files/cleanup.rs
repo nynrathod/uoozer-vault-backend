@@ -1,19 +1,35 @@
-use crate::core::storage::StorageService;
+//! Background maintenance worker.
+//!
+//! Runs on an interval from application startup (`lib.rs`):
+//! 1. deletes orphaned upload invariants (inactive versions whose objects
+//!    are no longer referenced),
+//! 2. retries queued R2 deletions until HEAD confirms the object is gone,
+//! 3. purges expired signup tokens,
+//! 4. purges trash older than the configured retention.
+//!
+//! Storage deletion safety net: every hard delete inserts into
+//! `pending_storage_deletions` in the same transaction; this worker keeps
+//! retrying until the objects are verifiably gone, so a crashed delete can
+//! never leak storage.
+
 use chrono::Utc;
 use sqlx::PgPool;
 use std::time::Duration;
-use tracing::info;
+
+use crate::core::storage::Storage;
 
 pub struct CleanupService {
     db: PgPool,
-    storage: StorageService,
+    storage: Storage,
 }
 
 impl CleanupService {
-    pub fn new(db: PgPool, storage: StorageService) -> Self {
+    pub fn new(db: PgPool, storage: Storage) -> Self {
         Self { db, storage }
     }
 
+    /// Deletes orphaned versions: inactive, older than the cutoff, and no
+    /// longer pointed at by any file.
     pub async fn cleanup_orphaned_versions(
         &self,
         older_than_hours: i64,
@@ -56,7 +72,7 @@ impl CleanupService {
         .execute(&self.db)
         .await?;
 
-        info!(
+        tracing::info!(
             deleted_versions = result.rows_affected(),
             deleted_r2_objects = key_count,
             "orphaned upload cleanup completed"
@@ -65,6 +81,8 @@ impl CleanupService {
         Ok(result.rows_affected() as usize)
     }
 
+    /// Retries queued storage deletions. A key leaves the queue only after
+    /// the object HEADs as gone.
     pub async fn retry_pending_storage_deletions(&self) -> Result<usize, sqlx::Error> {
         if !self.storage.is_configured() {
             return Ok(0);
@@ -82,11 +100,11 @@ impl CleanupService {
 
         if let Err(e) = self.storage.delete_objects(&keys).await {
             tracing::warn!(error = ?e, count = keys.len(),
-            "pending storage deletion attempt failed — retrying next cycle");
+                "pending storage deletion attempt failed — retrying next cycle");
             sqlx::query(
                 "UPDATE pending_storage_deletions
-             SET attempts = attempts + 1, last_attempt_at = now(), last_error = $2
-             WHERE r2_key = ANY($1)",
+                 SET attempts = attempts + 1, last_attempt_at = now(), last_error = $2
+                 WHERE r2_key = ANY($1)",
             )
             .bind(&keys)
             .bind(e.to_string())
@@ -120,24 +138,9 @@ impl CleanupService {
         Ok(res.rows_affected())
     }
 
-    pub async fn run_periodic_cleanup(self, interval_minutes: u64, older_than_hours: i64) {
-        let mut interval = tokio::time::interval(Duration::from_secs(interval_minutes * 60));
-        loop {
-            interval.tick().await;
-            if let Err(e) = self.cleanup_orphaned_versions(older_than_hours).await {
-                tracing::error!(error = ?e, "orphaned version cleanup failed");
-            }
-            if let Err(e) = self.retry_pending_storage_deletions().await {
-                tracing::error!(error = ?e, "pending storage deletion retry failed");
-            }
-            if let Err(e) = self.purge_expired_pending_signups().await {
-                tracing::error!(error = ?e, "pending signup purge failed");
-            }
-        }
-    }
-
-    /// Hard-deletes files/folders trashed longer than `retention_days`.
-    /// Mirrors empty_trash, driven by the worker instead of the user.
+    /// Hard-deletes files and folder trees trashed longer than
+    /// `retention_days`. Mirrors `empty_trash`, driven by the worker
+    /// instead of the user.
     pub async fn purge_expired_trash(&self, retention_days: i64) -> Result<usize, sqlx::Error> {
         let cutoff = Utc::now() - chrono::Duration::days(retention_days);
         let mut tx = self.db.begin().await?;
@@ -235,5 +238,31 @@ impl CleanupService {
 
         tx.commit().await?;
         Ok(files_deleted as usize)
+    }
+
+    /// The periodic loop. Interval and retention windows come from
+    /// `[cleanup]` in the configuration.
+    pub async fn run_periodic(
+        self,
+        interval_minutes: u64,
+        orphan_retention_hours: i64,
+        trash_retention_days: i64,
+    ) {
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_minutes * 60));
+        loop {
+            interval.tick().await;
+            if let Err(e) = self.cleanup_orphaned_versions(orphan_retention_hours).await {
+                tracing::error!(error = ?e, "orphaned version cleanup failed");
+            }
+            if let Err(e) = self.retry_pending_storage_deletions().await {
+                tracing::error!(error = ?e, "pending storage deletion retry failed");
+            }
+            if let Err(e) = self.purge_expired_pending_signups().await {
+                tracing::error!(error = ?e, "pending signup purge failed");
+            }
+            if let Err(e) = self.purge_expired_trash(trash_retention_days).await {
+                tracing::error!(error = ?e, "expired trash purge failed");
+            }
+        }
     }
 }
