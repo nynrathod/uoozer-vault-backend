@@ -1,8 +1,4 @@
--- Pending signups: the two-phase signup (init → complete) holds the salt
--- and KDF parameters between the two calls. Expired rows are purged by the
--- cleanup worker.
-
-CREATE TABLE pending_signups (
+CREATE TABLE IF NOT EXISTS pending_signups (
     signup_token     TEXT PRIMARY KEY,
     email            TEXT NOT NULL,
     email_normalized TEXT NOT NULL,
@@ -11,5 +7,4 @@ CREATE TABLE pending_signups (
     expires_at       TIMESTAMPTZ NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
-CREATE INDEX idx_pending_signups_expiry ON pending_signups (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pending_signups_expiry ON pending_signups (expires_at);

@@ -11,7 +11,7 @@ CREATE TABLE users (
     user_id              UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
     email                TEXT         NOT NULL UNIQUE,
     email_normalized     TEXT         NOT NULL UNIQUE,
-    full_name            TEXT         NOT NULL DEFAULT '',
+		full_name TEXT NOT NULL DEFAULT '',
 
     -- KDF parameters (stored per-user for forward-compatible upgrades)
     salt                 BYTEA        NOT NULL,
@@ -29,11 +29,8 @@ CREATE TABLE users (
     recovery_wrapped_dek       BYTEA  NOT NULL,
     recovery_wrapped_dek_nonce BYTEA  NOT NULL,
 
-    -- User's identity public key (Ed25519, 32 bytes)
-    identity_pubkey      BYTEA       NOT NULL,
-
-    -- Profile
-    avatar_url           TEXT,
+    -- User's identity public key (Ed25519, 32 bytes) — for future sig verification
+    identity_pubkey      BYTEA        NOT NULL,
 
     -- Lifecycle
     created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
@@ -45,3 +42,4 @@ CREATE TABLE users (
 );
 
 CREATE INDEX idx_users_email_normalized ON users (email_normalized);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;

@@ -1,5 +1,5 @@
 -- Audit log: append-only record of security-relevant events.
--- No UPDATE or DELETE path exists in the application (enforced by test).
+-- Cannot be modified or deleted (no UPDATE/DELETE grants in prod).
 
 CREATE TABLE audit_logs (
     audit_id              UUID         PRIMARY KEY DEFAULT gen_random_uuid(),

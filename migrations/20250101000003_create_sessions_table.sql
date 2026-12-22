@@ -1,7 +1,7 @@
 -- Sessions: refresh-token-based, device-bound, with rotation reuse detection.
 -- Access tokens are stateless (JWT); refresh tokens are stored hashed here.
 -- On rotation: old refresh token's `rotated_to` is set; if an already-rotated
--- token is presented again, the entire session chain is revoked (reuse).
+-- token is presented again, the entire session is revoked (reuse detected).
 
 CREATE TABLE sessions (
     session_id            UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -18,8 +18,7 @@ CREATE TABLE sessions (
     revoked_at            TIMESTAMPTZ,
     revoked_reason        TEXT,
 
-    -- Rotation chain: when this token is rotated, `rotated_to` points to
-    -- the new session.
+    -- Rotation chain: when this token is rotated, `rotated_to` points to the new session.
     rotated_to            UUID         REFERENCES sessions(session_id),
 
     -- Request metadata at creation

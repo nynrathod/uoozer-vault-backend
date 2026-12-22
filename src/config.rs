@@ -38,8 +38,11 @@ pub struct Settings {
 
 /// Deployment environment. Governs security posture: production refuses to
 /// start with development fallbacks (see [`Settings::validate`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+///
+/// Values are parsed case-insensitively and accept the common short forms
+/// (`prod`, `dev`) so a deployment configured with e.g. `Production` or
+/// `PROD` keeps starting instead of failing configuration deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Environment {
     #[default]
     Development,
@@ -53,6 +56,22 @@ impl Environment {
 
     pub fn is_development(&self) -> bool {
         matches!(self, Self::Development)
+    }
+}
+
+impl<'de> Deserialize<'de> for Environment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" => Ok(Self::Production),
+            "development" | "dev" => Ok(Self::Development),
+            other => Err(<D::Error as serde::de::Error>::custom(format!(
+                "unknown environment {other:?} — expected production or development"
+            ))),
+        }
     }
 }
 
@@ -363,6 +382,22 @@ fn default_presign_ttl() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_parsing_accepts_common_spellings() {
+        let parse = |raw: &str| {
+            serde_json::from_value::<Environment>(serde_json::Value::String(raw.to_string()))
+        };
+
+        assert!(parse("production").unwrap().is_production());
+        assert!(parse("Production").unwrap().is_production());
+        assert!(parse("PROD").unwrap().is_production());
+        assert!(parse(" development ").unwrap().is_development());
+        assert!(parse("Dev").unwrap().is_development());
+
+        assert!(parse("staging").is_err());
+        assert!(parse("").is_err());
+    }
 
     #[test]
     fn storage_defaults_are_the_documented_values() {

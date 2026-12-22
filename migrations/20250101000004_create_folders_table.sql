@@ -1,11 +1,6 @@
 -- Folders: encrypted metadata + self-referencing parent_folder_id.
 -- Server sees tree structure (UUIDs) but NEVER folder names.
--- `encrypted_metadata` contains: { name, color, icon, ... } encrypted
--- client-side.
---
--- Note: files reference folders with ON DELETE CASCADE — a folder row must
--- only ever be deleted AFTER its files were explicitly deleted by the
--- service (all deletion paths do this).
+-- `encrypted_metadata` contains: { name, color, icon, ... } encrypted client-side.
 
 CREATE TABLE folders (
     folder_id             UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -16,9 +11,9 @@ CREATE TABLE folders (
     encrypted_metadata    BYTEA        NOT NULL,
     metadata_nonce        BYTEA        NOT NULL,  -- 24 bytes (XChaCha20 nonce)
 
-    created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
-    updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
-    deleted_at           TIMESTAMPTZ,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    deleted_at            TIMESTAMPTZ,
 
     CONSTRAINT metadata_nonce_length CHECK (length(metadata_nonce) = 24)
 );
