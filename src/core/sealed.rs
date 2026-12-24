@@ -95,6 +95,24 @@ pub fn ed25519_public_key(s: &str, what: &str) -> Result<Vec<u8>, AppError> {
     fixed_length(s, ED25519_PUBLIC_KEY_LEN, what)
 }
 
+/// Expected length of every auth key the server is asked to bcrypt: the
+/// 32-byte HKDF output produced by the client, base64-encoded. Enforcing the
+/// exact length matters because bcrypt silently truncates its input at 72
+/// bytes; without this check two different keys sharing a prefix would verify
+/// identically.
+pub const AUTH_KEY_LEN: usize = 32;
+
+/// Decodes a base64 auth key and requires exactly 32 bytes.
+pub fn auth_key(s: &str, what: &str) -> Result<Vec<u8>, AppError> {
+    let bytes = decode_base64(s)?;
+    if bytes.len() != AUTH_KEY_LEN {
+        return Err(AppError::BadRequest(format!(
+            "{what} must be {AUTH_KEY_LEN} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Validates the structural integrity of a sealed blob.
 ///
 /// Checks: known version, supported algorithm tag, base64-decodable
@@ -296,5 +314,14 @@ mod tests {
         assert!(ed25519_public_key(&B64.encode([0u8; 32]), "key").is_ok());
         assert!(blob("", "payload").is_err());
         assert!(blob("!!!", "payload").is_err());
+    }
+
+    #[test]
+    fn auth_key_requires_exactly_32_bytes() {
+        assert!(auth_key(&B64.encode([7u8; 32]), "auth key").is_ok());
+        assert!(auth_key(&B64.encode([7u8; 31]), "auth key").is_err());
+        assert!(auth_key(&B64.encode([7u8; 33]), "auth key").is_err());
+        assert!(auth_key("", "auth key").is_err());
+        assert!(auth_key("not-base64", "auth key").is_err());
     }
 }

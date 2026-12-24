@@ -187,6 +187,8 @@ impl AuthService {
         let wrapped_dek_nonce = zk::nonce_24(&req.wrapped_dek_nonce)?;
         let recovery_wrapped_dek = zk::blob(&req.recovery_wrapped_dek, "recovery wrapped DEK")?;
         let recovery_wrapped_dek_nonce = zk::nonce_24(&req.recovery_wrapped_dek_nonce)?;
+        zk::auth_key(&req.auth_key, "auth key")?;
+        zk::auth_key(&req.recovery_auth_key, "recovery auth key")?;
 
         let auth_key_hash = crypto::hash_auth_key(&req.auth_key, self.config.bcrypt.cost)?;
         let recovery_auth_key_hash =
@@ -278,8 +280,10 @@ impl AuthService {
     ) -> Result<AuthResponse, AppError> {
         let normalized = req.email.to_lowercase().trim().to_string();
 
-        // Cheap structural checks before any DB work.
-        zk::blob(&req.auth_key, "auth key")?;
+        // Cheap structural checks before any DB work. The exact 32-byte
+        // length keeps every auth key inside bcrypt's 72-byte input window,
+        // so no two distinct keys can collide on a shared truncated prefix.
+        zk::auth_key(&req.auth_key, "auth key")?;
         zk::blob(&req.device_pubkey, "device public key")?;
 
         let user: Option<LoginUserRow> = sqlx::query_as(
@@ -298,8 +302,11 @@ impl AuthService {
         } = match user {
             Some(u) => u,
             None => {
-                // Equalize timing with the real bcrypt path.
-                let _ = crypto::verify_auth_key(&req.auth_key, crypto::DUMMY_BCRYPT_HASH);
+                // Equalize timing with the real bcrypt path at the same cost.
+                let _ = crypto::verify_auth_key(
+                    &req.auth_key,
+                    &crypto::timing_equalization_hash(self.config.bcrypt.cost),
+                );
                 return Err(AppError::InvalidCredentials);
             }
         };
@@ -414,16 +421,24 @@ impl AuthService {
             return Err(AppError::InvalidRefreshToken);
         }
 
-        if let Some(next_session_id) = rotated_to {
-            // Reuse detected: revoke the old session and the one it rotated
-            // to, then refuse.
+        if let Some(_rotated_to) = rotated_to {
+            // Reuse detected: revoke the presented session and every
+            // descendant along its rotation chain, then refuse. Revoking only
+            // the immediate successor would leave grandchild tokens usable.
             sqlx::query(
-                "UPDATE sessions
-                 SET revoked_at = now(), revoked_reason = 'reuse_detected'
-                 WHERE session_id = $1 OR session_id = $2",
+                r#"
+                WITH RECURSIVE chain AS (
+                    SELECT session_id, rotated_to FROM sessions WHERE session_id = $1
+                    UNION ALL
+                    SELECT s.session_id, s.rotated_to FROM sessions s
+                    JOIN chain c ON s.session_id = c.rotated_to
+                )
+                UPDATE sessions
+                SET revoked_at = now(), revoked_reason = 'reuse_detected'
+                WHERE session_id IN (SELECT session_id FROM chain) AND revoked_at IS NULL
+                "#,
             )
             .bind(session_id)
-            .bind(next_session_id)
             .execute(&mut *tx)
             .await?;
 
@@ -559,6 +574,7 @@ impl AuthService {
     ) -> Result<(), AppError> {
         let new_wrapped_dek_nonce = zk::nonce_24(&req.new_wrapped_dek_nonce)?;
         let new_wrapped_dek = zk::blob(&req.new_wrapped_dek, "wrapped DEK")?;
+        zk::auth_key(&req.new_auth_key, "new auth key")?;
         let new_auth_key_hash = crypto::hash_auth_key(&req.new_auth_key, self.config.bcrypt.cost)?;
 
         let mut tx = self.db.begin().await?;

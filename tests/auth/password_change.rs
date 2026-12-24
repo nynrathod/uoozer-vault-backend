@@ -67,3 +67,23 @@ async fn change_password_bad_nonce_fails() {
 
     assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn change_password_oversized_new_auth_key_rejected() {
+    let (server, _pool, _guard) = setup_app().await;
+    let (access, _, _, _) = common::signup_full(&server, "osk_pw@example.com").await;
+
+    let mut req = factory::change_password_req();
+    req["new_auth_key"] = json!(factory::random_b64(100));
+
+    let resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/password")))
+        .header("authorization", format!("Bearer {access}"))
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+}

@@ -49,7 +49,13 @@ struct TestUser {
 /// `DATABASE_URL` in `.env`, with the crate's real migrations applied.
 /// `quota_bytes` is only set by the file-engine cases below (a small quota
 /// makes the quota test cheap); every other test inherits .env values.
-async fn test_app_with(pool: PgPool, quota_bytes: Option<i64>) -> TestApp {
+/// `note_budget_bytes` likewise shrinks the sealed-note storage budget for
+/// the budget test.
+async fn test_app_with(
+    pool: PgPool,
+    quota_bytes: Option<i64>,
+    note_budget_bytes: Option<i64>,
+) -> TestApp {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("uoozer_vault_backend=debug")
         .with_test_writer()
@@ -61,6 +67,9 @@ async fn test_app_with(pool: PgPool, quota_bytes: Option<i64>) -> TestApp {
     settings.cors.allowed_origins = vec!["http://127.0.0.1:5173".to_string()];
     if let Some(quota) = quota_bytes {
         settings.storage.user_quota_bytes = quota;
+    }
+    if let Some(note_budget) = note_budget_bytes {
+        settings.storage.note_storage_bytes = note_budget;
     }
     // Presigning is an offline SigV4 computation, so static test credentials
     // are enough for the engine flow and no test ever contacts real storage.
@@ -89,7 +98,7 @@ async fn test_app_with(pool: PgPool, quota_bytes: Option<i64>) -> TestApp {
 }
 
 async fn test_app(pool: PgPool) -> TestApp {
-    test_app_with(pool, None).await
+    test_app_with(pool, None, None).await
 }
 
 async fn new_user(
@@ -925,6 +934,41 @@ async fn insert_and_remove_in_one_batch_nets_to_delete(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     let (_, body) = list(&app, &user, "").await;
     assert_eq!(body["notes"].as_array().unwrap().len(), 0);
+}
+
+// ── Sealed-storage budget ───────────────────────────────────────────────
+
+/// A tiny sealed-note storage budget admits a small note and rejects a note
+/// whose ciphertext would push the account past the ceiling, without
+/// affecting other users.
+#[sqlx::test(migrations = "./migrations")]
+async fn note_storage_budget_rejects_oversize_sealed_data(pool: PgPool) {
+    let app = test_app_with(pool, None, Some(3_000)).await;
+    let user = user(&app).await;
+
+    let (status, _) = upsert(&app, &user, vec![envelope(Uuid::new_v4(), 1)], vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let oversize = envelope_with(Uuid::new_v4(), 1, |value| {
+        value["sealed"]["ciphertext"] = json!(B64.encode([7u8; 4_000]));
+    });
+    let (status, body) = upsert(&app, &user, vec![oversize], vec![]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// Re-saving an existing note never trips the budget: replaced notes
+/// overwrite bytes of the same order instead of adding new ones.
+#[sqlx::test(migrations = "./migrations")]
+async fn note_storage_budget_ignores_replacement_saves(pool: PgPool) {
+    let app = test_app_with(pool, None, Some(1_000)).await;
+    let user = user(&app).await;
+
+    let id = Uuid::new_v4();
+    let (status, _) = upsert(&app, &user, vec![envelope(id, 1)], vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = upsert(&app, &user, vec![envelope(id, 2)], vec![]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1845,7 +1889,7 @@ async fn reinserting_a_deleted_note_id_creates_a_fresh_note(pool: PgPool) {
 /// The engine harness: the same builder with a tiny quota so the quota case
 /// is cheap (every engine upload here is 100 "bytes").
 async fn engine_app(pool: PgPool) -> TestApp {
-    test_app_with(pool, Some(10_000)).await
+    test_app_with(pool, Some(10_000), None).await
 }
 
 fn enc_b64(bytes: &[u8]) -> String {

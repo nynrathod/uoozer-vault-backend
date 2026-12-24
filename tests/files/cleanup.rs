@@ -1,4 +1,5 @@
 use crate::common;
+use crate::common::API;
 use crate::common::setup_app;
 
 #[tokio::test]
@@ -62,5 +63,3 @@ async fn cleanup_deletes_orphaned_versions_only() {
             .unwrap();
     assert_eq!(orphan_count, 0);
 }
-
-use crate::common::API;

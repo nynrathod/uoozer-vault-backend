@@ -18,6 +18,12 @@ pub const MAX_NOTES_PER_BATCH: usize = 500;
 /// Per-user note count ceiling (protects the database from runaway clients).
 pub const MAX_NOTES_PER_USER: i64 = 100_000;
 
+/// Per-user ceiling on sealed note storage (ciphertext + nonce bytes) in the
+/// database. Without it, a scripted client could park 100k × 2 MiB blobs —
+/// several hundred gigabytes — in the shared database while the byte-based
+/// file quota never applies to notes.
+pub const MAX_USER_NOTE_STORAGE_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteEnvelope {

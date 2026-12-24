@@ -21,7 +21,7 @@ async fn validation_error_format() {
     assertions::assert_error_code(&body, "VALIDATION_ERROR");
 
     insta::assert_json_snapshot!("validation_error", body, {
-        ".error.message" => "[message]"
+        ".error.message" => "REDACTED"
     });
 }
 
@@ -43,7 +43,7 @@ async fn unauthorized_error_format() {
     assertions::assert_error_code(&body, "UNAUTHORIZED");
 
     insta::assert_json_snapshot!("unauthorized_error", body, {
-        ".error.message" => "[message]"
+        ".error.message" => "REDACTED"
     });
 }
 
@@ -67,7 +67,7 @@ async fn conflict_error_format() {
     assertions::assert_error_code(&body, "CONFLICT");
 
     insta::assert_json_snapshot!("conflict_error", body, {
-        ".error.message" => "[message]"
+        ".error.message" => "REDACTED"
     });
 }
 

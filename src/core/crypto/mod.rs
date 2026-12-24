@@ -14,5 +14,5 @@ pub use hashing::{constant_time_eq, hash_refresh_token};
 pub use jwt::{AccessTokenClaims, JwtKeyPair, RefreshTokenClaims};
 pub use passwords::{
     DUMMY_BCRYPT_HASH, argon2_params_json, deterministic_fake_salt, generate_salt, hash_auth_key,
-    verify_auth_key,
+    timing_equalization_hash, verify_auth_key,
 };

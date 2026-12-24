@@ -30,6 +30,14 @@ impl CleanupService {
 
     /// Deletes orphaned versions: inactive, older than the cutoff, and no
     /// longer pointed at by any file.
+    ///
+    /// Rows are deleted before objects, with the doomed keys collected from
+    /// the same statement: a version that completes while this runs is
+    /// re-checked out of the WHERE clause, so a live upload's objects are
+    /// never deleted underneath it. Every collected key is queued in
+    /// `pending_storage_deletions`, so a failed batch delete is retried by
+    /// [`CleanupService::retry_pending_storage_deletions`] instead of
+    /// leaking the object forever.
     pub async fn cleanup_orphaned_versions(
         &self,
         older_than_hours: i64,
@@ -38,15 +46,21 @@ impl CleanupService {
 
         let r2_keys: Vec<String> = sqlx::query_scalar(
             r#"
-            SELECT c.r2_key
-            FROM file_chunks c
-            JOIN file_versions v ON c.version_id = v.version_id
-            WHERE v.is_active = false
-              AND v.created_at < $1
-              AND NOT EXISTS (
-                SELECT 1 FROM files f
-                WHERE f.current_version_id = v.version_id
-              )
+            WITH doomed AS (
+                DELETE FROM file_versions v
+                WHERE v.is_active = false
+                  AND v.created_at < $1
+                  AND NOT EXISTS (
+                    SELECT 1 FROM files f WHERE f.current_version_id = v.version_id
+                  )
+                RETURNING v.version_id
+            ),
+            doomed_chunks AS (
+                DELETE FROM file_chunks c
+                WHERE c.version_id IN (SELECT version_id FROM doomed)
+                RETURNING c.r2_key
+            )
+            SELECT r2_key FROM doomed_chunks
             "#,
         )
         .bind(cutoff)
@@ -54,31 +68,37 @@ impl CleanupService {
         .await?;
 
         let key_count = r2_keys.len();
+        if key_count > 0 {
+            let mut tx = self.db.begin().await?;
+            sqlx::query(
+                "INSERT INTO pending_storage_deletions (r2_key)
+                 SELECT k FROM unnest($1::text[]) AS k
+                 ON CONFLICT (r2_key) DO NOTHING",
+            )
+            .bind(&r2_keys)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
 
-        self.storage.delete_objects_best_effort(&r2_keys).await;
-
-        let result = sqlx::query(
-            r#"
-            DELETE FROM file_versions
-            WHERE is_active = false
-              AND created_at < $1
-              AND NOT EXISTS (
-                SELECT 1 FROM files f
-                WHERE f.current_version_id = file_versions.version_id
-              )
-            "#,
-        )
-        .bind(cutoff)
-        .execute(&self.db)
-        .await?;
+            self.storage.delete_objects_best_effort(&r2_keys).await;
+        }
 
         tracing::info!(
-            deleted_versions = result.rows_affected(),
             deleted_r2_objects = key_count,
             "orphaned upload cleanup completed"
         );
 
-        Ok(result.rows_affected() as usize)
+        Ok(key_count)
+    }
+
+    /// Removes sessions that expired more than a month ago. Their refresh
+    /// tokens can never authenticate again (JWT expiry precedes the row
+    /// expiry), so keeping them only grows the table.
+    pub async fn purge_expired_sessions(&self) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now() - interval '30 days'")
+            .execute(&self.db)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     /// Retries queued storage deletions. A key leaves the queue only after
@@ -259,6 +279,9 @@ impl CleanupService {
             }
             if let Err(e) = self.purge_expired_pending_signups().await {
                 tracing::error!(error = ?e, "pending signup purge failed");
+            }
+            if let Err(e) = self.purge_expired_sessions().await {
+                tracing::error!(error = ?e, "expired session purge failed");
             }
             if let Err(e) = self.purge_expired_trash(trash_retention_days).await {
                 tracing::error!(error = ?e, "expired trash purge failed");

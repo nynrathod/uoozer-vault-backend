@@ -280,11 +280,17 @@ impl ShareService {
         self.verify_file_in_share(share_id, file_id, is_authenticated)
             .await?;
 
-        let version_id: Uuid =
+        // A file whose upload never completed has no active version to
+        // serve; report it as an incomplete upload instead of erroring.
+        let version_id: Option<Uuid> =
             sqlx::query_scalar("SELECT current_version_id FROM files WHERE file_id = $1")
                 .bind(file_id)
-                .fetch_one(&self.db)
-                .await?;
+                .fetch_optional(&self.db)
+                .await?
+                .flatten();
+        let version_id = version_id.ok_or(AppError::BadRequest(
+            "file upload is not complete — no active version".into(),
+        ))?;
 
         let version: (Vec<u8>, i64, i32) = sqlx::query_as(
             "SELECT encryption_header, total_size, total_chunks FROM file_versions WHERE version_id = $1",

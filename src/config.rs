@@ -232,6 +232,10 @@ pub struct StorageConfig {
     pub user_quota_bytes: i64,
     #[serde(default = "default_max_file_size")]
     pub max_file_size_bytes: i64,
+    /// Ceiling on a user's sealed note storage (ciphertext + nonce bytes) in
+    /// the database. Defaults to `MAX_USER_NOTE_STORAGE_BYTES`.
+    #[serde(default = "default_note_storage_bytes")]
+    pub note_storage_bytes: i64,
 }
 
 impl Default for StorageConfig {
@@ -239,6 +243,7 @@ impl Default for StorageConfig {
         Self {
             user_quota_bytes: default_user_quota_bytes(),
             max_file_size_bytes: default_max_file_size(),
+            note_storage_bytes: default_note_storage_bytes(),
         }
     }
 }
@@ -254,6 +259,10 @@ fn default_user_quota_bytes() -> i64 {
 
 fn default_max_file_size() -> i64 {
     DEFAULT_MAX_FILE_SIZE_BYTES
+}
+
+fn default_note_storage_bytes() -> i64 {
+    crate::features::notes::dto::MAX_USER_NOTE_STORAGE_BYTES
 }
 
 #[derive(Debug, Clone, Deserialize)]

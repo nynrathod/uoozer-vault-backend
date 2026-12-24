@@ -173,3 +173,46 @@ async fn login_existing_device_with_matching_pubkey_updates_last_seen() {
 
     assert_eq!(login2.status(), 200);
 }
+
+// ── Auth-key length enforcement ──────────────────────────
+
+/// Auth keys must be exactly 32 bytes: bcrypt silently truncates its input at
+/// 72 bytes, so an oversized key sharing a prefix with the real one would
+/// verify identically. Oversized keys are rejected before any DB work.
+#[tokio::test]
+async fn login_oversized_auth_key_returns_400() {
+    let (server, _pool, _guard) = setup_app().await;
+
+    let resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/login")))
+        .json(&factory::login_req(
+            "osk@example.com",
+            &factory::random_b64(100),
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    common::assertions::assert_error_code(&body, "BAD_REQUEST");
+}
+
+#[tokio::test]
+async fn login_short_auth_key_returns_400() {
+    let (server, _pool, _guard) = setup_app().await;
+
+    let resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/login")))
+        .json(&factory::login_req(
+            "ssk@example.com",
+            &factory::random_b64(10),
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+}

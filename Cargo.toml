@@ -19,15 +19,15 @@ http = "1.4"
 
 # Database
 sqlx = { version = "0.9", default-features = false, features = [
-	"runtime-tokio",
-	"tls-rustls",
-	"postgres",
-	"uuid",
-	"chrono",
-	"json",
-	"macros",
-	"migrate",
-	"ipnetwork",
+        "runtime-tokio",
+        "tls-rustls",
+        "postgres",
+        "uuid",
+        "chrono",
+        "json",
+        "macros",
+        "migrate",
+        "ipnetwork",
 ] }
 
 # Serialization
@@ -41,10 +41,10 @@ anyhow = "1.0"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = [
-	"env-filter",
-	"json",
-	"fmt",
-	"chrono",
+        "env-filter",
+        "json",
+        "fmt",
+        "chrono",
 ] }
 
 # Crypto
@@ -57,8 +57,8 @@ base64 = "0.23"
 hex = "0.4"
 ed25519-dalek = { version = "3.0", features = ["pkcs8", "pem", "rand_core"] }
 pkcs8 = { version = "0.11", features = ["std", "alloc"] }
-jsonwebtoken = { version = "10.4", default-features = false, features = [
-	"rust_crypto",
+jsonwebtoken = { version = "12", default-features = false, features = [
+        "rust_crypto",
 ] }
 # Object storage
 aws-config = { version = "1.10", features = ["behavior-version-latest"] }
@@ -83,9 +83,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # HTTP test client
 axum-test = "16"
 reqwest = { version = "0.13", default-features = false, features = [
-	"json",
-	"rustls",
-	"multipart",
+        "json",
+        "rustls",
+        "multipart",
 ] }
 tokio = { version = "1.53", features = ["full", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

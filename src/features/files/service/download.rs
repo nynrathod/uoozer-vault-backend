@@ -38,12 +38,16 @@ impl FileService {
 
         let target_version_id = match version_id {
             Some(vid) => {
+                // The requested version must belong to the requested file:
+                // otherwise a version id from one of the caller's other
+                // files would be served under this file's manifest.
                 let exists: Option<(Uuid,)> = sqlx::query_as(
                     "SELECT v.version_id FROM file_versions v JOIN files f ON f.file_id = v.file_id
-                     WHERE v.version_id = $1 AND f.user_id = $2",
+                     WHERE v.version_id = $1 AND v.file_id = $3 AND f.user_id = $2",
                 )
                 .bind(vid)
                 .bind(user_id)
+                .bind(file_id)
                 .fetch_optional(&self.db)
                 .await?;
                 if exists.is_none() {

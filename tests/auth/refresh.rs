@@ -112,3 +112,59 @@ async fn refresh_garbage_string_returns_401() {
 
     assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
 }
+
+/// Replaying the first token of a rotation chain must revoke the entire
+/// chain, including grandchildren: revoking only the immediate successor
+/// would leave the token minted after it usable.
+///
+/// Each request rides a distinct client IP: the auth-rate limiter allows a
+/// handful of requests per minute per IP, and this scenario needs more
+/// rotations than one IP affords.
+#[tokio::test]
+async fn refresh_replay_revokes_entire_rotation_chain() {
+    let (server, _pool, _guard) = setup_app().await;
+    let (_, refresh_1, _, _) = common::signup_full(&server, "chain@example.com").await;
+
+    let rotate = |token: String, ip: u8| {
+        let server = &server;
+        async move {
+            server
+                .client
+                .post(server.url(&format!("{API}/auth/refresh")))
+                .header("x-forwarded-for", format!("10.1.0.{ip}"))
+                .json(&json!({ "refresh_token": token }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let resp2 = rotate(refresh_1.clone(), 1).await;
+    assert_eq!(resp2.status(), 200);
+    let refresh_2: String = resp2.json::<serde_json::Value>().await.unwrap()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp3 = rotate(refresh_2.clone(), 2).await;
+    assert_eq!(resp3.status(), 200);
+    let refresh_3: String = resp3.json::<serde_json::Value>().await.unwrap()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Replaying the original token is detected as theft.
+    let replay = rotate(refresh_1, 3).await;
+    assert_eq!(replay.status(), 401);
+
+    // Both descendants must now be dead, not just the immediate successor.
+    let retry_2 = rotate(refresh_2, 4).await;
+    assert_eq!(retry_2.status(), 401, "immediate successor must be revoked");
+
+    let retry_3 = rotate(refresh_3, 5).await;
+    assert_eq!(
+        retry_3.status(),
+        401,
+        "grandchild token must be revoked too"
+    );
+}

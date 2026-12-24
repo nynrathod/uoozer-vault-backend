@@ -569,13 +569,16 @@ impl FileService {
         }
 
         // Orphaned versions: inactive, old, and no longer pointed at by
-        // their file (aborted re-uploads).
+        // their file (aborted re-uploads). Scoped to the caller's files: the
+        // endpoint is per-user maintenance and must not touch other users'
+        // upload invariants.
         let orphan_keys: Vec<String> = sqlx::query_scalar(
             r#"
             WITH doomed AS (
                 DELETE FROM file_versions v
                 WHERE v.is_active = false
                   AND v.created_at < $1
+                  AND v.file_id IN (SELECT file_id FROM files WHERE user_id = $2)
                   AND NOT EXISTS (SELECT 1 FROM files f WHERE f.current_version_id = v.version_id)
                 RETURNING v.version_id
             ),
@@ -588,6 +591,7 @@ impl FileService {
             "#,
         )
         .bind(cutoff)
+        .bind(user_id)
         .fetch_all(&mut *tx)
         .await?;
 

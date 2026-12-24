@@ -262,3 +262,69 @@ async fn signup_concurrent_same_email_no_race() {
         "The other should fail"
     );
 }
+
+// ── Auth-key length enforcement ──────────────────────────
+
+#[tokio::test]
+async fn signup_oversized_auth_key_returns_400() {
+    let (server, _pool, _guard) = setup_app().await;
+
+    let init_resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/signup/init")))
+        .json(&json!({ "email": "bigkey@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    let token = init_resp.json::<serde_json::Value>().await.unwrap()["signup_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut payload = factory::signup_complete_req("bigkey@example.com");
+    payload["signup_token"] = json!(token);
+    payload["auth_key"] = json!(factory::random_b64(100));
+
+    let resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/signup/complete")))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    common::assertions::assert_error_code(&body, "BAD_REQUEST");
+}
+
+#[tokio::test]
+async fn signup_oversized_recovery_auth_key_returns_400() {
+    let (server, _pool, _guard) = setup_app().await;
+
+    let init_resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/signup/init")))
+        .json(&json!({ "email": "bigrecovery@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    let token = init_resp.json::<serde_json::Value>().await.unwrap()["signup_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut payload = factory::signup_complete_req("bigrecovery@example.com");
+    payload["signup_token"] = json!(token);
+    payload["recovery_auth_key"] = json!(factory::random_b64(90));
+
+    let resp = server
+        .client
+        .post(server.url(&format!("{API}/auth/signup/complete")))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+}

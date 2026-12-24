@@ -66,6 +66,7 @@ const NOTE_COLUMNS: &str = "note_id, folder_id, parent_note_id, sealed_version, 
 pub struct NoteService {
     db: PgPool,
     sync: SyncHub,
+    max_note_storage_bytes: i64,
 }
 
 impl NoteService {
@@ -73,6 +74,7 @@ impl NoteService {
         Self {
             db: state.db.clone(),
             sync: state.sync.clone(),
+            max_note_storage_bytes: state.config.storage.note_storage_bytes,
         }
     }
 
@@ -192,22 +194,36 @@ impl NoteService {
         }
 
         // Quota counts only notes that do not exist yet; re-saving existing
-        // notes must never push an account over the limit.
-        let existing_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM notes WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let new_count = batch
+        // notes must never push an account over the limit. The same applies
+        // to the sealed-storage budget: only new notes add bytes, replaced
+        // notes overwrite bytes of the same order of magnitude.
+        let (existing_count, existing_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext) + LENGTH(nonce)), 0)
+             FROM notes WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let new_notes = batch
             .changed
             .iter()
             .filter(|note| !current_revisions.contains_key(&note.id) && !removed.contains(&note.id))
-            .count() as i64;
+            .collect::<Vec<_>>();
+        let new_count = new_notes.len() as i64;
         if existing_count + new_count > MAX_NOTES_PER_USER {
             return Err(AppError::BadRequest(format!(
                 "note limit reached: at most {} notes per account",
                 MAX_NOTES_PER_USER
             )));
+        }
+        let new_bytes: i64 = new_notes
+            .iter()
+            .map(|note| (note.sealed.ciphertext.len() + note.sealed.nonce.len()) as i64)
+            .sum();
+        if existing_bytes + new_bytes > self.max_note_storage_bytes {
+            return Err(AppError::BadRequest(
+                "note storage limit reached for this account".into(),
+            ));
         }
 
         for note in &batch.changed {

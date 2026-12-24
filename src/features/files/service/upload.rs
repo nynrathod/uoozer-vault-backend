@@ -17,6 +17,11 @@ use crate::features::files::dto::{
     CreateFileResponse, DownloadChunkInfo, ResumeInfoResponse,
 };
 
+/// Upper bound for a stored or reported R2 ETag. Real ETags are MD5/SHA hex
+/// with optional quotes (32–72 characters); anything longer is garbage a
+/// client is trying to stash in the database.
+const MAX_ETAG_LEN: usize = 128;
+
 /// Hash and key material a bulk-init upload defers to bulk-complete.
 struct DeferredUploadMaterial {
     plaintext_blake3: Vec<u8>,
@@ -442,8 +447,20 @@ impl FileService {
     ) -> Result<CreateFileResponse, AppError> {
         self.validate_upload_request(&req, true)?;
 
+        // A new version replaces the current one's bytes, so the quota is
+        // charged on the delta (new size minus the size already counted for
+        // this file), not on the full new size.
+        let current_file_size: i64 = sqlx::query_scalar(
+            "SELECT total_size FROM files WHERE file_id = $1 AND user_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(file_id)
+        .bind(user_id)
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
         let current_usage = self.storage_usage(user_id).await?;
-        if current_usage + req.total_size > self.user_quota_bytes {
+        if current_usage - current_file_size + req.total_size > self.user_quota_bytes {
             return Err(self.quota_error(current_usage));
         }
 
@@ -559,6 +576,11 @@ impl FileService {
         plaintext_blake3: String,
         total_size: i64,
     ) -> Result<serde_json::Value, AppError> {
+        if total_size < 0 {
+            return Err(AppError::BadRequest(
+                "total_size must not be negative".into(),
+            ));
+        }
         let current_usage = self.storage_usage(user_id).await?;
         if current_usage + total_size > self.user_quota_bytes {
             return Err(AppError::BadRequest("storage quota exceeded".into()));
@@ -822,6 +844,11 @@ impl FileService {
             if let Some(etag) = req.r2_etags.get(chunk_index)
                 && uploaded_at.is_none()
             {
+                if etag.len() > MAX_ETAG_LEN {
+                    return Err(AppError::BadRequest(format!(
+                        "r2_etag for chunk {chunk_index} is not a plausible etag"
+                    )));
+                }
                 sqlx::query(
                     "UPDATE file_chunks SET uploaded_at = now(), r2_etag = $1 WHERE version_id = $2 AND chunk_index = $3",
                 )
@@ -872,8 +899,14 @@ impl FileService {
             .execute(&mut *tx)
             .await?;
 
+        // The file's size follows its active version: quota accounting and
+        // listings read `files.total_size`, which would otherwise stay at the
+        // first version's size forever.
         sqlx::query(
-            "UPDATE files SET current_version_id = $1, updated_at = now() WHERE file_id = $2",
+            "UPDATE files f
+             SET current_version_id = $1, total_size = v.total_size, updated_at = now()
+             FROM file_versions v
+             WHERE v.version_id = $1 AND f.file_id = $2",
         )
         .bind(req.version_id)
         .bind(file_id)
@@ -1082,6 +1115,12 @@ impl FileService {
         user_id: Uuid,
         req: crate::features::files::dto::VerifyChunkRequest,
     ) -> Result<ChunkStatusResponse, AppError> {
+        if req.r2_etag.len() > MAX_ETAG_LEN {
+            return Err(AppError::BadRequest(
+                "r2_etag is not a plausible etag".into(),
+            ));
+        }
+
         let chunk: Option<ChunkRow> = sqlx::query_as(
             "SELECT c.chunk_id, c.segment_index, c.r2_key, c.r2_etag
              FROM file_chunks c JOIN file_versions v ON v.version_id = c.version_id JOIN files f ON f.file_id = v.file_id
@@ -1122,8 +1161,6 @@ impl FileService {
                     if normalized_head != normalized_client {
                         tracing::warn!(
                             chunk_index = req.chunk_index,
-                            head_etag = %etag,
-                            client_etag = %req.r2_etag,
                             "etag mismatch during chunk verification"
                         );
                         return Err(AppError::BadRequest(

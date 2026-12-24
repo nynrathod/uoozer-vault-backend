@@ -192,3 +192,46 @@ async fn list_shares_returns_only_own_shares() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["shares"].as_array().unwrap().len(), 0);
 }
+
+/// A shared file whose upload never completed has no active version: the
+/// shared-file manifest must report an incomplete upload (400) instead of an
+/// internal error (500).
+#[tokio::test]
+async fn shared_file_manifest_for_incomplete_upload_returns_400() {
+    let (server, pool, _guard) = setup_app().await;
+    let (access, _, _, _) = common::signup_full(&server, "share_incomplete@example.com").await;
+    let user_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT user_id FROM users WHERE email = 'share_incomplete@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // A file row with no completed version: upload initiated, never finished.
+    let file_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO files (file_id, user_id, encrypted_metadata, metadata_nonce, plaintext_blake3, total_size, current_version_id)
+         VALUES ($1, $2, $3, $4, $5, 1024, NULL)",
+    )
+    .bind(file_id)
+    .bind(user_id)
+    .bind(vec![0u8; 48])
+    .bind(vec![0u8; 24])
+    .bind(vec![0u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let share_id = create_share_for_file(&server, &access, file_id).await;
+
+    let resp = server
+        .client
+        .get(server.url(&format!("{API}/shares/{share_id}/files/{file_id}")))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    common::assertions::assert_error_code(&body, "BAD_REQUEST");
+}
