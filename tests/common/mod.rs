@@ -9,6 +9,78 @@ use uoozer_vault_backend::config::Settings;
 
 pub const API: &str = "/api/v1";
 
+/// Resolves the database the integration suite runs on. The URL must come
+/// from the environment (`TEST_DATABASE_URL`, or `.env.test` which the
+/// harness loads below): there is deliberately no default, because the
+/// suite truncates every table in the database it connects to. Any database
+/// whose name is not clearly a throwaway test database is refused. This
+/// runs before any connection, migration or truncate, so the suite can
+/// never wipe real data regardless of how the environment is configured.
+fn resolve_test_database_url() -> String {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap_or_default();
+    if url.trim().is_empty() {
+        panic!(
+            "TEST_DATABASE_URL is not set: the test suite refuses to guess a \
+             database because it truncates every table in the one it connects \
+             to.\nSet it in .env.test or the environment to a throwaway \
+             database whose name contains `test`, for example \
+             postgres://postgres:postgres@localhost:5432/uoozer_vault_test. \
+             See .env.test.example for a template."
+        );
+    }
+    let name = database_name(&url).unwrap_or_default();
+    if !name.to_ascii_lowercase().contains("test") {
+        panic!(
+            "refusing to run the test suite against database `{name}`: \
+             the suite truncates every table in it.\nSet TEST_DATABASE_URL to \
+             a throwaway database whose name contains `test`."
+        );
+    }
+    url
+}
+
+/// `postgres://user:pass@host:port/dbname?params` → `dbname`.
+fn database_name(url: &str) -> Option<&str> {
+    url.rsplit_once('/')?.1.split('?').next()
+}
+
+/// Creates the test database named by `TEST_DATABASE_URL` if the server does
+/// not have it yet, so a fresh checkout can run the suite without manual
+/// setup. Best effort: only fatal if the subsequent connect fails too.
+/// Connection options (query parameters) are preserved on the administrative
+/// connection.
+async fn ensure_database_exists(db_url: &str) {
+    let Some((prefix, rest)) = db_url.rsplit_once('/') else {
+        return;
+    };
+    let (name, query) = match rest.split_once('?') {
+        Some((name, query)) => (name, Some(query)),
+        None => (rest, None),
+    };
+    if name.is_empty() {
+        return;
+    }
+    let admin_url = match query {
+        Some(query) => format!("{prefix}/postgres?{query}"),
+        None => format!("{prefix}/postgres"),
+    };
+    let Ok(pool) = PgPool::connect(&admin_url).await else {
+        return;
+    };
+    let escaped = name.replace('"', "\"\"");
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{escaped}""#
+    )))
+    .execute(&pool)
+    .await
+    {
+        let msg = e.to_string();
+        if !msg.contains("already exists") {
+            eprintln!("warning: could not create test database `{name}`: {msg}");
+        }
+    }
+}
+
 pub struct TestServer {
     pub client: Client,
     pub addr: SocketAddr,
@@ -36,8 +108,8 @@ impl Drop for TestGuard {
 pub async fn setup_app() -> (TestServer, PgPool, TestGuard) {
     dotenvy::from_filename(".env.test").ok();
 
-    let db_url = std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:admin@localhost:5432/uoozer_vault".to_string());
+    let db_url = resolve_test_database_url();
+    ensure_database_exists(&db_url).await;
 
     unsafe {
         std::env::set_var("DATABASE_URL", &db_url);

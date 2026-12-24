@@ -91,7 +91,9 @@ impl ServerConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
-    #[serde(default = "default_db_url")]
+    /// From `DATABASE_URL`. Deliberately no hardcoded fallback: an empty
+    /// value fails startup in `validate` with an explicit message.
+    #[serde(default)]
     pub url: String,
     pub max_connections: u32,
     pub min_connections: u32,
@@ -339,6 +341,12 @@ impl Settings {
     /// `figment::Error` is large but fixed by the config-loading API.
     #[allow(clippy::result_large_err)]
     fn validate(&self) -> Result<(), figment::Error> {
+        if self.database.url.is_empty() {
+            return Err(figment::Error::from(
+                "DATABASE_URL must be set: the server refuses to fall back to a \
+                 guessed database",
+            ));
+        }
         if self.environment.is_production() {
             if self.prelogin_pepper.is_empty() || self.prelogin_pepper == default_prelogin_pepper()
             {
@@ -377,10 +385,6 @@ fn map_env_flag(name: &str, apply: impl FnOnce(bool)) {
     if let Ok(val) = std::env::var(name) {
         apply(val == "1" || val.eq_ignore_ascii_case("true"));
     }
-}
-
-fn default_db_url() -> String {
-    "postgres://vault:vault@localhost:5432/uoozer_vault".to_string()
 }
 
 /// Development-only fallback. Production rejects it in `validate`.
