@@ -25,6 +25,10 @@ cost = 12
 
 [cors]
 # Leave empty here; actual origins come from CORS_ALLOWED_ORIGINS.
+# Production serving (drive.uoozer.com): set
+#   CORS_ALLOWED_ORIGINS=https://drive.uoozer.com,https://uoozer.com,https://www.uoozer.com
+# The drive.uoozer.com frontend proxies /api same-origin, so preflights
+# never fire in normal traffic — this list is belt-and-braces.
 allowed_origins = []
 
 [rate_limit]
