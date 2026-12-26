@@ -10,7 +10,7 @@ on:
       - "tests/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "default.toml"
+      - "config/default.toml"
       - "deny.toml"
       - "Dockerfile"
       - "migrations/**"
