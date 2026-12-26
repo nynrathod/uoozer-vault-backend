@@ -22,7 +22,7 @@ env:
   PROJECT_ID: uoozer-vault-prod
   ARTIFACT_REPO: uoozer-vault-prod
   SERVICE: uoozer-vault-backend
-  CORS_ORIGINS: https://uoozer.com,https://www.uoozer.com
+  CORS_ORIGINS: https://drive.uoozer.com
   R2_ACCOUNT_ID: db9547fc31e114d3843c33312e69c9f2
 
 jobs:
