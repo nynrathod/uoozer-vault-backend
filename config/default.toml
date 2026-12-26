@@ -24,12 +24,10 @@ output_len = 32
 cost = 12
 
 [cors]
-# Leave empty here; actual origins come from CORS_ALLOWED_ORIGINS.
-# Production serving (drive.uoozer.com): set
-#   CORS_ALLOWED_ORIGINS=https://drive.uoozer.com,https://uoozer.com,https://www.uoozer.com
-# The drive.uoozer.com frontend proxies /api same-origin, so preflights
-# never fire in normal traffic — this list is belt-and-braces.
-allowed_origins = []
+# Only the drive subdomain is allowed; uoozer.com and every other
+# subdomain stay blocked. CORS_ALLOWED_ORIGINS may override this at
+# deploy time, but the app is only ever served from drive.uoozer.com.
+allowed_origins = ["https://drive.uoozer.com"]
 
 [rate_limit]
 auth_per_minute = 100
